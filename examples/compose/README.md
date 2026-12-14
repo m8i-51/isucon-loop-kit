@@ -59,7 +59,7 @@ docker compose --profile bench run --rm --no-deps bench ./bench -target http://w
 | ensure-access | 何もしない（SSH の鍵配布はしない） |
 | analyze / pack / bench-note | 手元のファイルだけ。pack の省略時は最新の全ホスト解析（無ければ raw を再集計）。`--host <name>` で 1 台。無い名前は終了コード 1 |
 
-web が2台あるとき、`pull` は `out/raw/<時刻>/web1/access.log` と `web2/access.log` を別々に残します。db も `mysql-slow.log` または `slow.log` をホストディレクトリに分けます。`isuctl analyze` はその全部を足します。`isuctl pack` の省略時は、最新の全ホスト解析を使います。全ホストの解析が無いときは raw を解析し直します。`isuctl analyze --host web1` で1台に絞ります。無いホスト名は終了コード 1 です。
+web が2台あるとき、`pull` は `out/raw/<時刻>/web1/access.log` と `web2/access.log` を別々に残します。db も `mysql-slow.log` または `slow.log` をホストディレクトリに分けます。`isuctl analyze` はその全部を足します。`isuctl pack` の省略時は、最新の全ホスト解析を使います。全ホストの解析が無いときは raw を一度だけ解析し直します。`isuctl analyze --host web1` で1台に絞ります。無いホスト名は終了コード 1 で、解析ディレクトリは作りません。同じ秒の `analyze` は `-01` のような接尾辞で別ディレクトリになります。
 
 Apache の LTSV は `request_time` をマイクロ秒で出します。`bootstrap` が対象ホストの `access_time_unit` を `us` にし、`pull` が秒に直してから alp に渡します。MySQL に寄せるときは db ホストを次のようにします。
 

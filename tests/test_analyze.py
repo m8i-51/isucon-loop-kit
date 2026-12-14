@@ -636,6 +636,50 @@ def test_run_analyze_host_flag_limits_one_host(tmp_path: Path, monkeypatch):
         run_analyze(raw_dir, host="web9")
 
 
+def test_run_analyze_same_second_does_not_replace_earlier_dir(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    raw_dir = tmp_path / "out" / "raw" / "20260809-120000"
+    web = raw_dir / "web1"
+    db = raw_dir / "db1"
+    web.mkdir(parents=True)
+    db.mkdir()
+    (web / "access.log").write_text(
+        "uri:/from-web\trequest_time:1.0\n",
+        encoding="utf-8",
+    )
+    (db / "mysql-slow.log").write_text(
+        "# Query_time: 1.00\nSELECT 1;\n",
+        encoding="utf-8",
+    )
+
+    with (
+        patch("isuctl.analyze.shutil.which", return_value=None),
+        patch("isuctl.analyze.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-130000"
+        first = run_analyze(raw_dir, host="web1")
+        second = run_analyze(raw_dir, host="db1")
+        dt.now.return_value.strftime.return_value = "20260809-130001"
+        third = run_analyze(raw_dir)
+
+    assert first.name == "20260809-130000"
+    assert second.name == "20260809-130000-01"
+    assert third.name == "20260809-130001"
+    names = sorted(
+        (path.name for path in (tmp_path / "out" / "analyze").iterdir()),
+        reverse=True,
+    )
+    assert names == ["20260809-130001", "20260809-130000-01", "20260809-130000"]
+    first_scope = json.loads((first / "scope.json").read_text(encoding="utf-8"))
+    second_scope = json.loads((second / "scope.json").read_text(encoding="utf-8"))
+    assert first_scope["host"] == "web1"
+    assert second_scope["host"] == "db1"
+    assert "/from-web" in (first / "alp.json").read_text(encoding="utf-8")
+    assert "/from-web" not in (second / "summary.md").read_text(encoding="utf-8")
+
+
 def test_cli_analyze_unknown_host_exits_nonzero(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     raw = tmp_path / "raw"

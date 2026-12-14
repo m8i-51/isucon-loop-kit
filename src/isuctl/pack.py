@@ -7,7 +7,7 @@ from pathlib import Path
 from isuctl.bench_result import latest_bench_result
 from isuctl.config import load_config
 from isuctl.log_sources import format_unknown_host, iter_host_logs
-from isuctl.paths import out_dir
+from isuctl.paths import out_dir, raw_marker
 
 TOP_N = 10
 SCHEMA_EXCERPT_LINES = 80
@@ -395,6 +395,34 @@ def _dir_covers_request(path: Path, host: str | None) -> bool:
     return host in _known_hosts(path)
 
 
+def _latest_raw_dir() -> Path | None:
+    raw_root = out_dir() / "raw"
+    if not raw_root.is_dir():
+        return None
+    dirs = sorted(
+        (path for path in raw_root.iterdir() if path.is_dir()),
+        reverse=True,
+    )
+    return dirs[0] if dirs else None
+
+
+def _hosts_in_raw(raw_dir: Path | None) -> list[str]:
+    if raw_dir is None:
+        return []
+    return [name for name in iter_host_logs(raw_dir) if name]
+
+
+def _all_hosts_for_raw(raw_dir: Path) -> Path | None:
+    """Newest all-hosts analyze already built from this raw directory."""
+    marker = raw_marker(raw_dir)
+    for path in _analyze_dirs_newest_first():
+        if _limited_host(path) is not None:
+            continue
+        if _read_object(path / "scope.json").get("raw") == marker:
+            return path
+    return None
+
+
 def _reaggregate_all_hosts() -> Path | None:
     # Circular: analyze.py imports normalize_alp_entry from this module.
     from isuctl.analyze import run_analyze
@@ -449,20 +477,40 @@ def _choose_default_analyze_dir(host: str | None) -> tuple[Path, str | None]:
     """Pick an analyze directory and a limited-host label.
 
     The label is set only when a plain pack has to use a host-limited
-    directory. Prefer the newest all-hosts directory. If none exists,
-    re-aggregate the latest raw logs. The label tells pack.md not to say
-    that a single-host directory is every host.
+    directory. Prefer the newest all-hosts directory. An unknown ``--host``
+    is rejected before anything is written. Re-aggregate the latest raw
+    logs only when that raw has no all-hosts analyze yet.
     """
     dirs = _analyze_dirs_newest_first()
     for path in dirs:
         if _dir_covers_request(path, host):
             return path, None
+
+    known = _names_for_unknown_host(dirs, None)
+    if host is not None and host not in known:
+        raise ValueError(format_unknown_host(host, known, kind="集計"))
+
+    raw = _latest_raw_dir()
+    existing = _all_hosts_for_raw(raw) if raw is not None else None
+    if existing is not None:
+        if host is None or _dir_covers_request(existing, host):
+            return existing, None
+        raise ValueError(
+            format_unknown_host(
+                host, _names_for_unknown_host(dirs, existing), kind="集計"
+            )
+        )
+    # Re-aggregate only when the latest raw can still produce this result.
+    # An unknown host has already returned. The same raw is not analyzed twice.
+    if host is not None and host not in _hosts_in_raw(raw):
+        raise ValueError(format_unknown_host(host, known, kind="集計"))
+
     fresh = _reaggregate_all_hosts()
     if fresh is not None and (host is None or _dir_covers_request(fresh, host)):
         return fresh, None
     if host is None and dirs:
         return dirs[0], _limited_host(dirs[0])
-    if host is not None and (dirs or fresh is not None or _raw_host_names()):
+    if host is not None:
         raise ValueError(
             format_unknown_host(
                 host, _names_for_unknown_host(dirs, fresh), kind="集計"

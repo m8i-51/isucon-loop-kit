@@ -670,6 +670,8 @@ def test_pack_unknown_host_skips_legacy_flat_analyze(
     )
 
     cfg = _write_config(tmp_path, work)
+    analyze_root = tmp_path / "out" / "analyze"
+    before = {path.name for path in analyze_root.iterdir()}
     with patch("isuctl.analyze.shutil.which", return_value=None):
         result = CliRunner().invoke(
             app, ["pack", "--config", str(cfg), "--host", "nope"]
@@ -680,3 +682,73 @@ def test_pack_unknown_host_skips_legacy_flat_analyze(
     assert "db1" in result.output
     assert "web2" in result.output
     assert "Traceback" not in result.output
+    assert {path.name for path in analyze_root.iterdir()} == before
+
+
+def test_pack_reaggregates_one_raw_once(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    raw = tmp_path / "out" / "raw" / "20260809-110000"
+    for name, uri in (("web1", "/from-web1"), ("web2", "/from-web2")):
+        host_dir = raw / name
+        host_dir.mkdir(parents=True)
+        (host_dir / "access.log").write_text(
+            f"uri:{uri}\trequest_time:1.0\n",
+            encoding="utf-8",
+        )
+    cfg = _write_config(tmp_path, work)
+    analyze_root = tmp_path / "out" / "analyze"
+    with (
+        patch("isuctl.analyze.shutil.which", return_value=None),
+        patch("isuctl.analyze.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-130000"
+        first = run_pack(cfg, None, host="web2")
+        created = {path.name for path in analyze_root.iterdir()}
+        second = run_pack(cfg, None, host="web2")
+        again = {path.name for path in analyze_root.iterdir()}
+    assert created == {"20260809-130000"}
+    assert again == created
+    text = second.read_text(encoding="utf-8")
+    assert "`/from-web2`" in text
+    assert first == second
+
+
+def test_pack_reuses_all_hosts_dir_for_the_same_raw(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    raw = tmp_path / "out" / "raw" / "20260809-110000" / "web2"
+    raw.mkdir(parents=True)
+    (raw / "access.log").write_text(
+        "uri:/from-web2\trequest_time:1.0\n",
+        encoding="utf-8",
+    )
+    analyze_dir = tmp_path / "out" / "analyze" / "20260809-120000"
+    _write_analyze(
+        analyze_dir,
+        uri="/from-web2",
+        summary="- 対象ホスト: すべて（`web2`）\n",
+        scope={
+            "host": None,
+            "hosts": ["web2"],
+            "raw": "raw/20260809-110000",
+        },
+    )
+    (analyze_dir / "alp-by-host.json").write_text(
+        json.dumps(
+            {
+                "web2": [
+                    {"uri": "/from-web2", "count": 1, "sum_time": 1.0, "avg_time": 1.0}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = _write_config(tmp_path, work)
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        run_pack(cfg, None, host="web2")
+    assert [path.name for path in (tmp_path / "out" / "analyze").iterdir()] == [
+        "20260809-120000"
+    ]

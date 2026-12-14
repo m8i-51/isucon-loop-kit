@@ -18,7 +18,7 @@ from isuctl.log_sources import (
     select_host_logs,
 )
 from isuctl.pack import normalize_alp_entry
-from isuctl.paths import out_dir
+from isuctl.paths import out_dir, raw_marker
 
 SLOW_FALLBACK_LINES = 200
 SLOW_DIGEST_MAX_CHARS = 80_000
@@ -97,6 +97,25 @@ def _parse_ltsv_line(line: str) -> dict[str, str]:
         key, value = part.split(":", 1)
         fields[key] = value
     return fields
+
+
+def _allocate_analyze_dir(timestamp: str) -> Path:
+    """Create an analyze directory. A taken name gets a zero-padded suffix.
+
+    ``20260809-130000-01`` sorts after ``20260809-130000`` and before the
+    next second, so newest-directory selection stays chronological.
+    """
+    root = out_dir() / "analyze"
+    root.mkdir(parents=True, exist_ok=True)
+    for n in range(100):
+        name = timestamp if n == 0 else f"{timestamp}-{n:02d}"
+        path = root / name
+        try:
+            path.mkdir(exist_ok=False)
+        except FileExistsError:
+            continue
+        return path
+    raise RuntimeError(f"解析ディレクトリを作れません: {timestamp}")
 
 
 def _latest_raw_dir() -> Path | None:
@@ -557,8 +576,7 @@ def run_analyze(
         )
 
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    analyze_dir = out_dir() / "analyze" / timestamp
-    analyze_dir.mkdir(parents=True, exist_ok=True)
+    analyze_dir = _allocate_analyze_dir(timestamp)
 
     alp_by_host: dict[str, list[dict[str, float | int | str]]] = {}
     merged_rows: list[dict[str, float | int | str]] = []
@@ -618,7 +636,11 @@ def run_analyze(
     # host is null when this directory summed every host. pack uses it to
     # tell an all-hosts run from ``analyze --host``.
     (analyze_dir / "scope.json").write_text(
-        json.dumps({"host": host, "hosts": named}, ensure_ascii=False, indent=2)
+        json.dumps(
+            {"host": host, "hosts": named, "raw": raw_marker(source_dir)},
+            ensure_ascii=False,
+            indent=2,
+        )
         + "\n",
         encoding="utf-8",
     )
