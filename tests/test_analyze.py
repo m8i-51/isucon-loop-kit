@@ -141,7 +141,15 @@ def test_cli_analyze_command(tmp_path: Path, monkeypatch):
         result = CliRunner().invoke(app, ["analyze", "--raw-dir", str(raw_dir)])
 
     assert result.exit_code == 0
-    run_analyze_mock.assert_called_once_with(raw_dir)
+    run_analyze_mock.assert_called_once_with(raw_dir, host=None)
+
+    with patch("isuctl.cli.run_analyze") as host_mock:
+        host_mock.return_value = tmp_path / "out" / "analyze" / "20260809-130000"
+        host_result = CliRunner().invoke(
+            app, ["analyze", "--raw-dir", str(raw_dir), "--host", "web1"]
+        )
+    assert host_result.exit_code == 0
+    host_mock.assert_called_once_with(raw_dir, host="web1")
 
 
 def test_cli_analyze_surfaces_value_error(tmp_path: Path, monkeypatch):
@@ -528,3 +536,95 @@ def test_run_analyze_falls_back_when_pgbadger_fails(tmp_path: Path, monkeypatch)
     slow_txt = (out_dir / "slow.txt").read_text(encoding="utf-8")
     assert "SELECT id FROM reports" in slow_txt
     assert "手元ツールなし" in slow_txt
+
+
+def test_run_analyze_sums_per_host_logs_and_ignores_flat_copy(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    raw_dir = tmp_path / "out" / "raw" / "20260809-120000"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "access.log").write_text(
+        "uri:/flat\trequest_time:9.0\n",
+        encoding="utf-8",
+    )
+    web1 = raw_dir / "web1"
+    web2 = raw_dir / "web2"
+    db1 = raw_dir / "db1"
+    db2 = raw_dir / "db2"
+    for path in (web1, web2, db1, db2):
+        path.mkdir()
+    (web1 / "access.log").write_text(
+        "uri:/api/foo\trequest_time:1.0\n",
+        encoding="utf-8",
+    )
+    (web2 / "access.log").write_text(
+        "uri:/api/foo\trequest_time:2.0\nuri:/api/bar\trequest_time:0.5\n",
+        encoding="utf-8",
+    )
+    (db1 / "mysql-slow.log").write_text(
+        "# Query_time: 1.00  Lock_time: 0 Rows_sent: 1 Rows_examined: 1\n"
+        "SELECT * FROM alpha;\n",
+        encoding="utf-8",
+    )
+    (db2 / "mysql-slow.log").write_text(
+        "# Query_time: 2.00  Lock_time: 0 Rows_sent: 1 Rows_examined: 1\n"
+        "SELECT * FROM beta;\n",
+        encoding="utf-8",
+    )
+
+    with (
+        patch("isuctl.analyze.shutil.which", return_value=None),
+        patch("isuctl.analyze.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-130000"
+        out_dir = run_analyze(raw_dir)
+
+    alp = json.loads((out_dir / "alp.json").read_text(encoding="utf-8"))
+    by_uri = {row["uri"]: row for row in alp}
+    assert "/flat" not in by_uri
+    assert by_uri["/api/foo"]["count"] == 2
+    assert by_uri["/api/foo"]["sum_time"] == pytest.approx(3.0)
+    assert by_uri["/api/bar"]["sum_time"] == pytest.approx(0.5)
+    by_host = json.loads((out_dir / "alp-by-host.json").read_text(encoding="utf-8"))
+    assert set(by_host) == {"web1", "web2"}
+    assert by_host["web1"][0]["sum_time"] == pytest.approx(1.0)
+    slow_txt = (out_dir / "slow.txt").read_text(encoding="utf-8")
+    assert "# file: db1/mysql-slow.log" in slow_txt
+    assert "# file: db2/mysql-slow.log" in slow_txt
+    assert "FROM alpha" in slow_txt
+    assert "FROM beta" in slow_txt
+    slow_by_host = json.loads((out_dir / "slow-by-host.json").read_text(encoding="utf-8"))
+    assert "alpha" in slow_by_host["db1"]
+    assert "beta" not in slow_by_host["db1"]
+    summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "対象ホスト: すべて" in summary
+    assert "`web1`" in summary and "`web2`" in summary
+
+
+def test_run_analyze_host_flag_limits_one_host(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    raw_dir = tmp_path / "out" / "raw" / "20260809-120000"
+    for name, line in (
+        ("web1", "uri:/api/foo\trequest_time:1.0\n"),
+        ("web2", "uri:/api/bar\trequest_time:2.0\n"),
+    ):
+        host_dir = raw_dir / name
+        host_dir.mkdir(parents=True)
+        (host_dir / "access.log").write_text(line, encoding="utf-8")
+
+    with (
+        patch("isuctl.analyze.shutil.which", return_value=None),
+        patch("isuctl.analyze.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-130000"
+        out_dir = run_analyze(raw_dir, host="web2")
+
+    alp = json.loads((out_dir / "alp.json").read_text(encoding="utf-8"))
+    assert [row["uri"] for row in alp] == ["/api/bar"]
+    summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "対象ホスト: `web2`" in summary
+    assert "/api/foo" not in summary
+
+    with pytest.raises(ValueError, match="web9"):
+        run_analyze(raw_dir, host="web9")

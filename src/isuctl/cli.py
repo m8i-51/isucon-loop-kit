@@ -256,9 +256,14 @@ def analyze(
     raw_dir: Path | None = typer.Option(
         None, "--raw-dir", help="生ログディレクトリ（省略時は最新の out/raw/*）"
     ),
+    host: str | None = typer.Option(
+        None,
+        "--host",
+        help="このホストのログだけを集計する。省略時は全 web / db",
+    ),
 ) -> None:
     """alp / slow 解析を実行する。"""
-    out = _cli_call(run_analyze, raw_dir)
+    out = _cli_call(run_analyze, raw_dir, host=host)
     typer.echo(f"解析結果: {out}")
 
 
@@ -272,9 +277,14 @@ def pack(
         "--analyze-dir",
         help="解析結果ディレクトリ（省略時は最新の out/analyze/*）",
     ),
+    host: str | None = typer.Option(
+        None,
+        "--host",
+        help="このホストの集計だけを pack する。省略時は全 web / db",
+    ),
 ) -> None:
     """Cursor 用の分析パックを作る。"""
-    path = _cli_call(run_pack, config, analyze_dir)
+    path = _cli_call(run_pack, config, analyze_dir, host=host)
     typer.echo(f"パック出力: {path}")
 
 

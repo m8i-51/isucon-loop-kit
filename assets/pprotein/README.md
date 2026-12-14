@@ -45,7 +45,7 @@ ssh -L 19000:127.0.0.1:19000 isucon@HOST
 ## 関連コマンド
 
 ```text
-isuctl pull      # リモートから生ログ取得
+isuctl pull      # ホストごとに out/raw/<時刻>/<ホスト名>/ へ生ログ取得
 isuctl analyze   # alp / slow 解析 → out/analyze/
 isuctl pack      # Cursor 用に発見事項を束ねる
 ```

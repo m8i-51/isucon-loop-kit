@@ -54,10 +54,12 @@ docker compose --profile bench run --rm --no-deps bench ./bench -target http://w
 | rollback | 手元を `--ref` に reset してから deploy |
 | bootstrap | nginx / Apache の LTSV を `cp` して reload。MySQL は cnf を `cp` して `restart`。PostgreSQL は `psql` で `ALTER SYSTEM SET log_min_duration_statement` と `pg_reload_conf()`。`pg_stat_statements` は `shared_preload_libraries` に入っているときだけ `CREATE EXTENSION` |
 | snapshot | コンテナ内で tar し、`cp` で `out/snapshots/` へ |
-| pull | ファイルは `cp`。`slow_log_via = "stderr"` のときは `logs --no-color` |
+| pull | ファイルは `cp` で `out/raw/<時刻>/<ホスト名>/`。`slow_log_via = "stderr"` のときは `logs --no-color` |
 | bench | `--profile <bench_profile> run --rm --no-deps <bench_service> <bench_command>` |
 | ensure-access | 何もしない（SSH の鍵配布はしない） |
-| analyze / pack / bench-note | 手元のファイルだけ |
+| analyze / pack / bench-note | 手元のファイルだけ。省略時は全ホストを足す。`--host <name>` で 1 台 |
+
+web が2台あるとき、`pull` は `out/raw/<時刻>/web1/access.log` と `web2/access.log` を別々に残します。db も `mysql-slow.log` または `slow.log` をホストディレクトリに分けます。`isuctl analyze` と `isuctl pack` はその全部を足し、`isuctl analyze --host web1` で1台に絞ります。
 
 Apache の LTSV は `request_time` をマイクロ秒で出します。`bootstrap` が対象ホストの `access_time_unit` を `us` にし、`pull` が秒に直してから alp に渡します。MySQL に寄せるときは db ホストを次のようにします。
 

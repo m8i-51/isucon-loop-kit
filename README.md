@@ -78,6 +78,8 @@ isuctl bench-note           # スコア報告（対話。引数でも可）
 isuctl rollback --ref HEAD~1
 ```
 
+`pull` はホストごとに `out/raw/<時刻>/<ホスト名>/` へ書きます。web が複数でも `access.log` は共有せず、db が複数の `mysql-slow.log` / `slow.log` も同じです。`analyze` と `pack` は省略時に全 web の access ログと全 db の slow ログを足し合わせます。1 台だけ見るときは `isuctl analyze --host web1` と `isuctl pack --host web1` です。ホストディレクトリの無い古い `out/raw/<時刻>/access.log` も `analyze` は読めます。
+
 既定ユーザーは `isucon`（`bootstrap_user=ubuntu`）。
 
 ## 手元の Docker Compose で練習
