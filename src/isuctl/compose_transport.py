@@ -19,6 +19,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from isuctl.bench_result import record_bench_result
 from isuctl.config import (
     ComposeConfig,
     Host,
@@ -180,8 +181,11 @@ def _docker_run(
     *,
     input_text: str | None = None,
     capture: bool = True,
+    echo: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     try:
+        if echo:
+            return _docker_run_echo(args, input_text=input_text)
         if capture:
             return subprocess.run(
                 args,
@@ -195,6 +199,33 @@ def _docker_run(
         raise RemoteError(
             "docker が PATH にありません。Docker Compose v2 (`docker compose`) が必要です。"
         ) from exc
+
+
+def _docker_run_echo(
+    args: list[str], *, input_text: str | None
+) -> subprocess.CompletedProcess[str]:
+    """Stream combined output to the terminal and keep a copy for the score."""
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE if input_text is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if input_text is not None and proc.stdin is not None:
+        proc.stdin.write(input_text)
+        proc.stdin.close()
+    chunks: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        chunks.append(line)
+    return subprocess.CompletedProcess(
+        args, proc.wait(), stdout="".join(chunks), stderr=""
+    )
 
 
 def _local_run(
@@ -996,6 +1027,10 @@ def run_bench(config_path: Path) -> None:
         compose.bench_service,
         *compose.bench_command,
     ]
-    proc = _docker_run(cmd, capture=False)
+    proc = _docker_run(cmd, capture=False, echo=True)
+    # Record before raising so a failed run still shows up in pack.md.
+    record_bench_result(
+        proc.stdout or "", returncode=proc.returncode, transport="compose"
+    )
     if proc.returncode != 0:
         raise RemoteError(f"bench が失敗しました (exit {proc.returncode})")

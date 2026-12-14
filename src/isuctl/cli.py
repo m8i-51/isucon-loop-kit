@@ -61,6 +61,10 @@ def _compose_config(path: Path) -> Path | None:
 def _cli_call[T](fn: Callable[..., T], *args: object, **kwargs: object) -> T:
     try:
         return fn(*args, **kwargs)
+    except (typer.Exit, SystemExit):
+        # typer.Exit is a RuntimeError. Re-raise it before the handler below
+        # so a deliberate exit is not printed and replaced.
+        raise
     except (DeployBlockedError, RemoteError, ValueError, RuntimeError) as exc:
         typer.secho(str(exc), fg=typer.colors.RED)
         raise typer.Exit(1) from exc
@@ -275,7 +279,7 @@ def pack(
     analyze_dir: Path | None = typer.Option(
         None,
         "--analyze-dir",
-        help="解析結果ディレクトリ（省略時は最新の out/analyze/*）",
+        help="解析結果ディレクトリ（省略時は最新の全ホスト解析。無ければ raw から再集計）",
     ),
     host: str | None = typer.Option(
         None,
@@ -294,7 +298,11 @@ def bench(
         default_config_path(), "--config", "-c", help="isucon.toml のパス"
     ),
 ) -> None:
-    """compose ネットワーク内でベンチを実行する。SSH の競技サーバでは起動しない。"""
+    """compose ネットワーク内でベンチを実行し、スコアと成否を記録する。
+
+    SSH の競技サーバではベンチを起動しない。記録は pack がどちらの
+    transport でも読む。
+    """
     _cli_call(run_bench, config)
     typer.echo("bench 完了")
 

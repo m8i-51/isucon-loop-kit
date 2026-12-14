@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -60,6 +61,8 @@ class DockerFake:
         self.by_service: dict[str, str] = {}
         self.sql: dict[str, str] = {}
         self.uploaded: list[tuple[str, str]] = []
+        self.bench_output = ""
+        self.bench_rc = 0
 
     def __call__(
         self,
@@ -67,8 +70,10 @@ class DockerFake:
         *,
         input_text: str | None = None,
         capture: bool = True,
+        echo: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append((list(args), input_text, capture))
+        self.echoed = echo
         sub = _subcommand(args)
         text = " ".join(args)
         rc = 0
@@ -96,6 +101,9 @@ class DockerFake:
             stdout = self.logs_by_service.get(service, self.logs)
         elif sub == "ps":
             stdout = self.ps
+        elif sub == "run":
+            stdout = self.bench_output
+            rc = self.bench_rc
         elif sub == "cp":
             src, dest = args[-2], args[-1]
             if ":" in src and ":" not in dest:
@@ -930,6 +938,7 @@ def test_provision_builds_and_ssh_provision_stays_ansible(
 def test_bench_runs_inside_compose_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     path = _write_compose(tmp_path)
     fake = DockerFake()
     _patch_docker(monkeypatch, fake)
@@ -948,9 +957,42 @@ def test_bench_runs_inside_compose_network(
     ]
 
 
+def test_bench_records_score_and_failed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    fake = DockerFake()
+    fake.bench_output = '{"pass": true, "score": 4321}\n'
+    _patch_docker(monkeypatch, fake)
+    run_bench(path)
+    ok = json.loads(
+        (tmp_path / "out" / "bench-runs.jsonl").read_text(encoding="utf-8")
+    )
+    assert ok["score"] == 4321
+    assert ok["passed"] is True
+    assert ok["transport"] == "compose"
+    assert ok["timestamp"]
+    assert fake.echoed is True
+
+    fake.bench_output = "score: 10\n"
+    fake.bench_rc = 1
+    with pytest.raises(RemoteError, match="bench が失敗しました"):
+        run_bench(path)
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "out" / "bench-runs.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert rows[-1]["score"] == 10
+    assert rows[-1]["passed"] is False
+
+
 def test_bench_refuses_ssh_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     path = tmp_path / "isucon.toml"
     save_config(
         path,
@@ -969,6 +1011,7 @@ def test_bench_refuses_ssh_config(
     with pytest.raises(ValueError, match="競技サーバ"):
         run_bench(path)
     assert fake.calls == []
+    assert not (tmp_path / "out" / "bench-runs.jsonl").exists()
 
 
 def test_cli_deploy_check_bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

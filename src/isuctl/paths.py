@@ -7,6 +7,14 @@ def out_dir(cwd: Path | None = None) -> Path:
     return (cwd or Path.cwd()) / "out"
 
 
+def raw_marker(raw_dir: Path, cwd: Path | None = None) -> str:
+    """Identify a raw directory without storing an absolute path."""
+    try:
+        return raw_dir.resolve().relative_to(out_dir(cwd).resolve()).as_posix()
+    except ValueError:
+        return raw_dir.name
+
+
 def ready_marker_path(local_dir: Path) -> Path:
     return local_dir / ".isucon-ready"
 

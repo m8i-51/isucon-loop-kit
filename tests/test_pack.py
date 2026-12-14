@@ -5,8 +5,16 @@ from unittest.mock import patch
 import pytest
 from typer.testing import CliRunner
 
+from isuctl.bench_result import record_bench_result
 from isuctl.cli import app
-from isuctl.config import Host, IsuconConfig, ProjectConfig, SshConfig, save_config
+from isuctl.config import (
+    ComposeConfig,
+    Host,
+    IsuconConfig,
+    ProjectConfig,
+    SshConfig,
+    save_config,
+)
 from isuctl.pack import (
     SQL_DISPLAY_MAX_CHARS,
     _extract_sql_lines,
@@ -19,6 +27,7 @@ from isuctl.pack import (
 
 REQUIRED_HEADINGS = [
     "# ISUCON 分析パック",
+    "## ベンチ",
     "## 遅いエンドポイント",
     "## 遅い SQL",
     "## 候補コード位置",
@@ -322,3 +331,424 @@ def test_extract_sql_lines_from_postgres_duration_summary():
     formatted = _format_top_sqls(sqls)
     assert "LOCK TABLE users" in formatted
     assert "FOR NO KEY UPDATE" in formatted
+
+
+def _write_analyze(
+    path: Path,
+    *,
+    uri: str,
+    summary: str,
+    scope: dict | None = None,
+) -> None:
+    path.mkdir(parents=True)
+    rows = [{"uri": uri, "count": 1, "sum_time": 1.0, "avg_time": 1.0}]
+    (path / "alp.json").write_text(json.dumps(rows), encoding="utf-8")
+    (path / "slow.txt").write_text("", encoding="utf-8")
+    (path / "summary.md").write_text(summary, encoding="utf-8")
+    if scope is not None:
+        (path / "scope.json").write_text(
+            json.dumps(scope), encoding="utf-8"
+        )
+
+
+def test_default_pack_prefers_newest_all_hosts_dir(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    older = tmp_path / "out" / "analyze" / "20260809-100000"
+    newer = tmp_path / "out" / "analyze" / "20260809-120000"
+    _write_analyze(
+        older,
+        uri="/from-all",
+        summary="- 対象ホスト: すべて（`web1`, `db1`）\n",
+        scope={"host": None, "hosts": ["db1", "web1"]},
+    )
+    _write_analyze(
+        newer,
+        uri="/from-db",
+        summary="- 対象ホスト: `db1`\n",
+        scope={"host": "db1", "hosts": ["db1"]},
+    )
+    content = run_pack(_write_config(tmp_path, work), None).read_text(encoding="utf-8")
+    assert "/from-all" in content
+    assert "/from-db" not in content
+    assert "対象ホスト: すべて" in content
+    assert "のみ" not in content
+
+
+def test_default_pack_skips_legacy_host_limited_summary(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    older = tmp_path / "out" / "analyze" / "20260809-100000"
+    newer = tmp_path / "out" / "analyze" / "20260809-120000"
+    _write_analyze(
+        older,
+        uri="/from-all",
+        summary="- 対象ホスト: すべて（`web1`）\n",
+    )
+    _write_analyze(
+        newer,
+        uri="/from-one",
+        summary="- 対象ホスト: `web1`\n",
+    )
+    content = run_pack(_write_config(tmp_path, work), None).read_text(encoding="utf-8")
+    assert "/from-all" in content
+    assert "/from-one" not in content
+    assert "対象ホスト: すべて" in content
+
+
+def test_default_pack_reaggregates_raw_when_only_host_limited(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    raw = tmp_path / "out" / "raw" / "20260809-090000"
+    for name, uri in (("web1", "/from-web"), ("web2", "/from-web2")):
+        host_dir = raw / name
+        host_dir.mkdir(parents=True)
+        (host_dir / "access.log").write_text(
+            f"uri:{uri}\trequest_time:1.0\n", encoding="utf-8"
+        )
+    limited = tmp_path / "out" / "analyze" / "20260809-100000"
+    _write_analyze(
+        limited,
+        uri="/only-web1",
+        summary="- 対象ホスト: `web1`\n",
+        scope={"host": "web1", "hosts": ["web1"]},
+    )
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        content = run_pack(_write_config(tmp_path, work), None).read_text(
+            encoding="utf-8"
+        )
+    assert "`/from-web`" in content
+    assert "`/from-web2`" in content
+    assert "/only-web1" not in content
+    assert "対象ホスト: すべて" in content
+
+
+def test_default_pack_labels_host_limited_dir_when_raw_is_missing(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    limited = tmp_path / "out" / "analyze" / "20260809-100000"
+    _write_analyze(
+        limited,
+        uri="/only-db",
+        summary="- 対象ホスト: `db1`\n",
+        scope={"host": "db1", "hosts": ["db1"]},
+    )
+    content = run_pack(_write_config(tmp_path, work), None).read_text(encoding="utf-8")
+    assert "対象ホスト: すべて" not in content
+    assert "`db1` のみ" in content
+    assert "/only-db" in content
+
+
+def test_explicit_host_limited_dir_is_not_called_all(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    limited = tmp_path / "out" / "analyze" / "20260809-100000"
+    _write_analyze(
+        limited,
+        uri="/only-db",
+        summary="- 対象ホスト: `db1`\n",
+        scope={"host": "db1", "hosts": ["db1"]},
+    )
+    content = run_pack(_write_config(tmp_path, work), limited).read_text(
+        encoding="utf-8"
+    )
+    assert "対象ホスト: すべて" not in content
+    assert "`db1` のみ" in content
+
+
+def test_single_host_all_hosts_analyze_still_says_all(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    analyze_dir = tmp_path / "out" / "analyze" / "20260809-100000"
+    _write_analyze(
+        analyze_dir,
+        uri="/only",
+        summary="- 対象ホスト: すべて（`web1`）\n",
+        scope={"host": None, "hosts": ["web1"]},
+    )
+    content = run_pack(_write_config(tmp_path, work), analyze_dir).read_text(
+        encoding="utf-8"
+    )
+    assert "対象ホスト: すべて" in content
+    assert "のみ" not in content
+
+
+def test_pack_host_ignores_newer_other_host_dir(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    older = tmp_path / "out" / "analyze" / "20260809-100000"
+    newer = tmp_path / "out" / "analyze" / "20260809-120000"
+    older.mkdir(parents=True)
+    (older / "alp.json").write_text(
+        json.dumps(
+            [
+                {"uri": "/web1", "count": 1, "sum_time": 1.0, "avg_time": 1.0},
+                {"uri": "/web2", "count": 1, "sum_time": 2.0, "avg_time": 2.0},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (older / "alp-by-host.json").write_text(
+        json.dumps(
+            {
+                "web1": [{"uri": "/web1", "count": 1, "sum_time": 1.0, "avg_time": 1.0}],
+                "web2": [{"uri": "/web2", "count": 1, "sum_time": 2.0, "avg_time": 2.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (older / "slow.txt").write_text("", encoding="utf-8")
+    (older / "scope.json").write_text(
+        json.dumps({"host": None, "hosts": ["web1", "web2"]}), encoding="utf-8"
+    )
+    _write_analyze(
+        newer,
+        uri="/only-web1",
+        summary="- 対象ホスト: `web1`\n",
+        scope={"host": "web1", "hosts": ["web1"]},
+    )
+    (newer / "alp-by-host.json").write_text(
+        json.dumps(
+            {"web1": [{"uri": "/only-web1", "count": 1, "sum_time": 1.0, "avg_time": 1.0}]}
+        ),
+        encoding="utf-8",
+    )
+    content = run_pack(_write_config(tmp_path, work), None, host="web2").read_text(
+        encoding="utf-8"
+    )
+    assert "/web2" in content
+    assert "/only-web1" not in content
+    assert "対象ホスト: `web2`" in content
+
+
+def test_pack_shows_bench_score_for_both_transports(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    analyze_dir = tmp_path / "out" / "analyze" / "20260809-100000"
+    _write_analyze(
+        analyze_dir,
+        uri="/api/foo",
+        summary="- 対象ホスト: すべて（`web1`）\n",
+        scope={"host": None, "hosts": ["web1"]},
+    )
+    ssh_cfg = _write_config(tmp_path, work)
+    compose_cfg = tmp_path / "compose.toml"
+    save_config(
+        compose_cfg,
+        IsuconConfig(
+            project=ProjectConfig(name="t", local_dir=str(work)),
+            compose=ComposeConfig(project_dir=str(tmp_path)),
+            hosts=[Host(name="web1", host="web", role=["web"], transport="compose")],
+        ),
+    )
+
+    missing = run_pack(ssh_cfg, analyze_dir).read_text(encoding="utf-8")
+    assert "記録がありません" in missing
+    assert missing.index("## ベンチ") < missing.index("## 遅いエンドポイント")
+
+    path = record_bench_result(
+        '{"pass": true, "score": 4321}\n', returncode=0, transport="compose"
+    )
+    recorded = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+    for cfg in (ssh_cfg, compose_cfg):
+        content = run_pack(cfg, analyze_dir).read_text(encoding="utf-8")
+        assert "4321" in content
+        assert "成功" in content
+        assert recorded["timestamp"] in content
+        assert content.index("## ベンチ") < content.index("対象ホスト:")
+
+    failed = record_bench_result(
+        "noise 200\n", returncode=1, transport="ssh"
+    )
+    failed_row = json.loads(failed.read_text(encoding="utf-8").splitlines()[-1])
+    content = run_pack(ssh_cfg, analyze_dir).read_text(encoding="utf-8")
+    assert "読み取れませんでした" in content
+    assert "失敗" in content
+    assert failed_row["timestamp"] in content
+    assert "4321" not in content
+
+
+def test_cli_pack_unknown_host_exits_nonzero(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    analyze_dir = tmp_path / "out" / "analyze" / "20260809-100000"
+    analyze_dir.mkdir(parents=True)
+    (analyze_dir / "alp.json").write_text("[]", encoding="utf-8")
+    (analyze_dir / "slow.txt").write_text("", encoding="utf-8")
+    (analyze_dir / "alp-by-host.json").write_text(
+        json.dumps({"web1": [], "db1": []}), encoding="utf-8"
+    )
+    (analyze_dir / "slow-by-host.json").write_text(
+        json.dumps({"db1": "SELECT 1;\n"}), encoding="utf-8"
+    )
+    cfg = _write_config(tmp_path, work)
+    result = CliRunner().invoke(
+        app,
+        [
+            "pack",
+            "--config",
+            str(cfg),
+            "--analyze-dir",
+            str(analyze_dir),
+            "--host",
+            "nope",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "nope" in result.output
+    assert "web1" in result.output
+    assert "db1" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_pack_unknown_host_skips_legacy_flat_analyze(
+    tmp_path: Path, monkeypatch
+):
+    """An empty pre-split analyze dir must not hide newer host names."""
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    legacy = tmp_path / "out" / "analyze" / "20260809-100000"
+    legacy.mkdir(parents=True)
+    (legacy / "alp.json").write_text("[]\n", encoding="utf-8")
+    (legacy / "slow.txt").write_text("", encoding="utf-8")
+    (legacy / "alp-by-host.json").write_text("{}\n", encoding="utf-8")
+    (legacy / "slow-by-host.json").write_text("{}\n", encoding="utf-8")
+    (legacy / "summary.md").write_text("# 解析サマリ\n", encoding="utf-8")
+
+    newer = tmp_path / "out" / "analyze" / "20260809-120000"
+    newer.mkdir(parents=True)
+    (newer / "alp.json").write_text(
+        json.dumps(
+            [{"uri": "/web1", "count": 1, "sum_time": 1.0, "avg_time": 1.0}]
+        ),
+        encoding="utf-8",
+    )
+    (newer / "slow.txt").write_text("SELECT 1;\n", encoding="utf-8")
+    (newer / "alp-by-host.json").write_text(
+        json.dumps(
+            {
+                "web1": [
+                    {"uri": "/web1", "count": 1, "sum_time": 1.0, "avg_time": 1.0}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (newer / "slow-by-host.json").write_text(
+        json.dumps({"db1": "SELECT 1;\n"}),
+        encoding="utf-8",
+    )
+    (newer / "scope.json").write_text(
+        json.dumps({"host": None, "hosts": ["db1", "web1"]}),
+        encoding="utf-8",
+    )
+    (newer / "summary.md").write_text(
+        "- 対象ホスト: すべて（`web1`, `db1`）\n",
+        encoding="utf-8",
+    )
+    raw_host = tmp_path / "out" / "raw" / "20260809-110000" / "web2"
+    raw_host.mkdir(parents=True)
+    (raw_host / "access.log").write_text(
+        "uri:/from-raw\trequest_time:1.0\n",
+        encoding="utf-8",
+    )
+
+    cfg = _write_config(tmp_path, work)
+    analyze_root = tmp_path / "out" / "analyze"
+    before = {path.name for path in analyze_root.iterdir()}
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        result = CliRunner().invoke(
+            app, ["pack", "--config", str(cfg), "--host", "nope"]
+        )
+    assert result.exit_code != 0
+    assert "(なし)" not in result.output
+    assert "web1" in result.output
+    assert "db1" in result.output
+    assert "web2" in result.output
+    assert "Traceback" not in result.output
+    assert {path.name for path in analyze_root.iterdir()} == before
+
+
+def test_pack_reaggregates_one_raw_once(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    raw = tmp_path / "out" / "raw" / "20260809-110000"
+    for name, uri in (("web1", "/from-web1"), ("web2", "/from-web2")):
+        host_dir = raw / name
+        host_dir.mkdir(parents=True)
+        (host_dir / "access.log").write_text(
+            f"uri:{uri}\trequest_time:1.0\n",
+            encoding="utf-8",
+        )
+    cfg = _write_config(tmp_path, work)
+    analyze_root = tmp_path / "out" / "analyze"
+    with (
+        patch("isuctl.analyze.shutil.which", return_value=None),
+        patch("isuctl.analyze.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-130000"
+        first = run_pack(cfg, None, host="web2")
+        created = {path.name for path in analyze_root.iterdir()}
+        second = run_pack(cfg, None, host="web2")
+        again = {path.name for path in analyze_root.iterdir()}
+    assert created == {"20260809-130000"}
+    assert again == created
+    text = second.read_text(encoding="utf-8")
+    assert "`/from-web2`" in text
+    assert first == second
+
+
+def test_pack_reuses_all_hosts_dir_for_the_same_raw(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    raw = tmp_path / "out" / "raw" / "20260809-110000" / "web2"
+    raw.mkdir(parents=True)
+    (raw / "access.log").write_text(
+        "uri:/from-web2\trequest_time:1.0\n",
+        encoding="utf-8",
+    )
+    analyze_dir = tmp_path / "out" / "analyze" / "20260809-120000"
+    _write_analyze(
+        analyze_dir,
+        uri="/from-web2",
+        summary="- 対象ホスト: すべて（`web2`）\n",
+        scope={
+            "host": None,
+            "hosts": ["web2"],
+            "raw": "raw/20260809-110000",
+        },
+    )
+    (analyze_dir / "alp-by-host.json").write_text(
+        json.dumps(
+            {
+                "web2": [
+                    {"uri": "/from-web2", "count": 1, "sum_time": 1.0, "avg_time": 1.0}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = _write_config(tmp_path, work)
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        run_pack(cfg, None, host="web2")
+    assert [path.name for path in (tmp_path / "out" / "analyze").iterdir()] == [
+        "20260809-120000"
+    ]

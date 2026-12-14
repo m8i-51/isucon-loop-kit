@@ -40,7 +40,7 @@ Docker Desktop のポート転送は、macOS の somaxconn（おおよそ 128）
 docker compose --profile bench run --rm --no-deps bench ./bench -target http://web
 ```
 
-過去問のベンチバイナリは `past-problem/bench/` に置き、`bench_command` をその引数に合わせます。スコアの記録は今まで通り `isuctl bench-note` です。`isuctl bench` はスコアを解釈しません。
+過去問のベンチバイナリは `past-problem/bench/` に置き、`bench_command` をその引数に合わせます。`isuctl bench` は出力からスコアと成否を読み、`out/bench-runs.jsonl` に実行時刻と一緒に残します。`pack.md` の先頭に最新の記録を出します。スコアが無いときはその旨を書きます。手元のメモは今まで通り `isuctl bench-note` です。
 
 ## コマンドと docker compose
 
@@ -55,11 +55,11 @@ docker compose --profile bench run --rm --no-deps bench ./bench -target http://w
 | bootstrap | nginx / Apache の LTSV を `cp` して reload。MySQL は cnf を `cp` して `restart`。PostgreSQL は `psql` で `ALTER SYSTEM SET log_min_duration_statement` と `pg_reload_conf()`。`pg_stat_statements` は `shared_preload_libraries` に入っているときだけ `CREATE EXTENSION` |
 | snapshot | コンテナ内で tar し、`cp` で `out/snapshots/` へ |
 | pull | ファイルは `cp` で `out/raw/<時刻>/<ホスト名>/`。`slow_log_via = "stderr"` のときは `logs --no-color` |
-| bench | `--profile <bench_profile> run --rm --no-deps <bench_service> <bench_command>` |
+| bench | `--profile <bench_profile> run --rm --no-deps <bench_service> <bench_command>`。スコアと成否を `out/bench-runs.jsonl` へ |
 | ensure-access | 何もしない（SSH の鍵配布はしない） |
-| analyze / pack / bench-note | 手元のファイルだけ。省略時は全ホストを足す。`--host <name>` で 1 台 |
+| analyze / pack / bench-note | 手元のファイルだけ。pack の省略時は最新の全ホスト解析（無ければ raw を再集計）。`--host <name>` で 1 台。無い名前は終了コード 1 |
 
-web が2台あるとき、`pull` は `out/raw/<時刻>/web1/access.log` と `web2/access.log` を別々に残します。db も `mysql-slow.log` または `slow.log` をホストディレクトリに分けます。`isuctl analyze` と `isuctl pack` はその全部を足し、`isuctl analyze --host web1` で1台に絞ります。
+web が2台あるとき、`pull` は `out/raw/<時刻>/web1/access.log` と `web2/access.log` を別々に残します。db も `mysql-slow.log` または `slow.log` をホストディレクトリに分けます。`isuctl analyze` はその全部を足します。`isuctl pack` の省略時は、最新の全ホスト解析を使います。全ホストの解析が無いときは raw を一度だけ解析し直します。`isuctl analyze --host web1` で1台に絞ります。無いホスト名は終了コード 1 で、解析ディレクトリは作りません。同じ秒の `analyze` は `-01` のような接尾辞で別ディレクトリになります。
 
 Apache の LTSV は `request_time` をマイクロ秒で出します。`bootstrap` が対象ホストの `access_time_unit` を `us` にし、`pull` が秒に直してから alp に渡します。MySQL に寄せるときは db ホストを次のようにします。
 
