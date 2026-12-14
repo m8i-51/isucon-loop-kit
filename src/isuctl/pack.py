@@ -6,7 +6,7 @@ from pathlib import Path
 
 from isuctl.bench_result import latest_bench_result
 from isuctl.config import load_config
-from isuctl.log_sources import format_unknown_host
+from isuctl.log_sources import format_unknown_host, iter_host_logs
 from isuctl.paths import out_dir
 
 TOP_N = 10
@@ -383,15 +383,16 @@ def _dir_covers_request(path: Path, host: str | None) -> bool:
     """True when this directory is a safe default for the request.
 
     A plain pack wants an all-hosts directory. ``--host`` can use an
-    all-hosts directory or one limited to that same host.
+    all-hosts directory that actually names that host, or one limited to
+    that same host. A pre-split analyze dir has empty by-host files and
+    no scope, so it does not satisfy an explicit ``--host``.
     """
     limited = _limited_host(path)
     if host is None:
         return limited is None
     if limited is not None:
         return limited == host
-    known = _known_hosts(path)
-    return not known or host in known
+    return host in _known_hosts(path)
 
 
 def _reaggregate_all_hosts() -> Path | None:
@@ -404,15 +405,43 @@ def _reaggregate_all_hosts() -> Path | None:
         return None
 
 
+def _remember_host(names: list[str], name: str) -> None:
+    if name and name not in names:
+        names.append(name)
+
+
 def _host_names_in(dirs: list[Path]) -> list[str]:
     names: list[str] = []
     for path in dirs:
         for name in _known_hosts(path):
-            if name not in names:
-                names.append(name)
+            _remember_host(names, name)
         limited = _limited_host(path)
-        if limited and limited not in names:
-            names.append(limited)
+        if limited:
+            _remember_host(names, limited)
+    return names
+
+
+def _raw_host_names() -> list[str]:
+    """Host directory names under ``out/raw/<timestamp>/<host>/``."""
+    raw_root = out_dir() / "raw"
+    if not raw_root.is_dir():
+        return []
+    names: list[str] = []
+    for raw_dir in sorted(
+        (path for path in raw_root.iterdir() if path.is_dir()),
+        reverse=True,
+    ):
+        for name in iter_host_logs(raw_dir):
+            _remember_host(names, name)
+    return names
+
+
+def _names_for_unknown_host(dirs: list[Path], extra: Path | None) -> list[str]:
+    names = _host_names_in(dirs)
+    if extra is not None:
+        names = _host_names_in([*dirs, extra])
+    for name in _raw_host_names():
+        _remember_host(names, name)
     return names
 
 
@@ -429,13 +458,15 @@ def _choose_default_analyze_dir(host: str | None) -> tuple[Path, str | None]:
         if _dir_covers_request(path, host):
             return path, None
     fresh = _reaggregate_all_hosts()
-    if fresh is not None:
+    if fresh is not None and (host is None or _dir_covers_request(fresh, host)):
         return fresh, None
     if host is None and dirs:
         return dirs[0], _limited_host(dirs[0])
-    if host is not None and dirs:
+    if host is not None and (dirs or fresh is not None or _raw_host_names()):
         raise ValueError(
-            format_unknown_host(host, _host_names_in(dirs), kind="集計")
+            format_unknown_host(
+                host, _names_for_unknown_host(dirs, fresh), kind="集計"
+            )
         )
     raise ValueError(
         "analyze ディレクトリがありません。先に analyze するか --analyze-dir を指定してください"

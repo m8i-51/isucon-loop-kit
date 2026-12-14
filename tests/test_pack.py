@@ -614,3 +614,69 @@ def test_cli_pack_unknown_host_exits_nonzero(tmp_path: Path, monkeypatch):
     assert "web1" in result.output
     assert "db1" in result.output
     assert "Traceback" not in result.output
+
+
+def test_pack_unknown_host_skips_legacy_flat_analyze(
+    tmp_path: Path, monkeypatch
+):
+    """An empty pre-split analyze dir must not hide newer host names."""
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    legacy = tmp_path / "out" / "analyze" / "20260809-100000"
+    legacy.mkdir(parents=True)
+    (legacy / "alp.json").write_text("[]\n", encoding="utf-8")
+    (legacy / "slow.txt").write_text("", encoding="utf-8")
+    (legacy / "alp-by-host.json").write_text("{}\n", encoding="utf-8")
+    (legacy / "slow-by-host.json").write_text("{}\n", encoding="utf-8")
+    (legacy / "summary.md").write_text("# 解析サマリ\n", encoding="utf-8")
+
+    newer = tmp_path / "out" / "analyze" / "20260809-120000"
+    newer.mkdir(parents=True)
+    (newer / "alp.json").write_text(
+        json.dumps(
+            [{"uri": "/web1", "count": 1, "sum_time": 1.0, "avg_time": 1.0}]
+        ),
+        encoding="utf-8",
+    )
+    (newer / "slow.txt").write_text("SELECT 1;\n", encoding="utf-8")
+    (newer / "alp-by-host.json").write_text(
+        json.dumps(
+            {
+                "web1": [
+                    {"uri": "/web1", "count": 1, "sum_time": 1.0, "avg_time": 1.0}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (newer / "slow-by-host.json").write_text(
+        json.dumps({"db1": "SELECT 1;\n"}),
+        encoding="utf-8",
+    )
+    (newer / "scope.json").write_text(
+        json.dumps({"host": None, "hosts": ["db1", "web1"]}),
+        encoding="utf-8",
+    )
+    (newer / "summary.md").write_text(
+        "- 対象ホスト: すべて（`web1`, `db1`）\n",
+        encoding="utf-8",
+    )
+    raw_host = tmp_path / "out" / "raw" / "20260809-110000" / "web2"
+    raw_host.mkdir(parents=True)
+    (raw_host / "access.log").write_text(
+        "uri:/from-raw\trequest_time:1.0\n",
+        encoding="utf-8",
+    )
+
+    cfg = _write_config(tmp_path, work)
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        result = CliRunner().invoke(
+            app, ["pack", "--config", str(cfg), "--host", "nope"]
+        )
+    assert result.exit_code != 0
+    assert "(なし)" not in result.output
+    assert "web1" in result.output
+    assert "db1" in result.output
+    assert "web2" in result.output
+    assert "Traceback" not in result.output
