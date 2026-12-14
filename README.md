@@ -78,7 +78,11 @@ isuctl bench-note           # スコア報告（対話。引数でも可）
 isuctl rollback --ref HEAD~1
 ```
 
-`pull` はホストごとに `out/raw/<時刻>/<ホスト名>/` へ書きます。web が複数でも `access.log` は共有せず、db が複数の `mysql-slow.log` / `slow.log` も同じです。`analyze` と `pack` は省略時に全 web の access ログと全 db の slow ログを足し合わせます。1 台だけ見るときは `isuctl analyze --host web1` と `isuctl pack --host web1` です。ホストディレクトリの無い古い `out/raw/<時刻>/access.log` も `analyze` は読めます。
+`pull` はホストごとに `out/raw/<時刻>/<ホスト名>/` へ書きます。web が複数でも `access.log` は共有せず、db が複数の `mysql-slow.log` / `slow.log` も同じです。`analyze` と `pack` は省略時に全 web の access ログと全 db の slow ログを足し合わせます。1 台だけ見るときは `isuctl analyze --host web1` と `isuctl pack --host web1` です。無いホスト名は、あるホスト名をメッセージに出して終了コード 1 で止まります。ホストディレクトリの無い古い `out/raw/<時刻>/access.log` も `analyze` は読めます。
+
+`pack` は `--analyze-dir` を省略すると、最新の全ホスト解析を使います。直前が `analyze --host` でも、それより新しい全ホストの解析があればそちらです。全ホストの解析が一つも無いときは、最新の `out/raw` を全ホストで解析し直してから pack します。1 台だけの解析ディレクトリを使うとき、先頭は「すべて」とは書かず、そのホストだけだと書きます。
+
+`isuctl bench`（compose）は出力からスコアと成否を読み、`out/bench-runs.jsonl` に実行時刻と一緒に残します。`pack.md` の先頭に、最新のスコア・成否・その実行時刻を出します。記録が無いとき、またはスコアを読めないときは、省略せずその旨を書きます。SSH の `isuctl bench` はベンチを起動せず、記録も足しません。pack はどちらの transport でも同じ節を読みます。
 
 既定ユーザーは `isucon`（`bootstrap_user=ubuntu`）。
 
@@ -94,7 +98,7 @@ isuctl rollback --ref HEAD~1
 | check | `docker compose ps`。web は `nginx -t` または `apachectl -t` |
 | provision | `docker compose up -d --build --wait` |
 | bootstrap | nginx / Apache の LTSV、MySQL slow、PostgreSQL の `ALTER SYSTEM SET log_min_duration_statement`。`pg_stat_statements` は `shared_preload_libraries` に入っているときだけ有効化 |
-| bench | compose ネットワーク内で `docker compose run`（bench profile） |
+| bench | compose ネットワーク内で `docker compose run`（bench profile）。スコアと成否を `out/bench-runs.jsonl` へ |
 | analyze / pack / bench-note | 手元のファイルだけ |
 
 Go のアプリイメージはビルド時にバイナリを焼く。`deploy` の build と up が反映の入口で、未コミットの変更はイメージに入らない。web / db を作り直したら、測る前に `bootstrap` をもう一度実行する。

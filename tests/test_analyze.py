@@ -600,6 +600,9 @@ def test_run_analyze_sums_per_host_logs_and_ignores_flat_copy(
     summary = (out_dir / "summary.md").read_text(encoding="utf-8")
     assert "対象ホスト: すべて" in summary
     assert "`web1`" in summary and "`web2`" in summary
+    scope = json.loads((out_dir / "scope.json").read_text(encoding="utf-8"))
+    assert scope["host"] is None
+    assert set(scope["hosts"]) == {"web1", "web2", "db1", "db2"}
 
 
 def test_run_analyze_host_flag_limits_one_host(tmp_path: Path, monkeypatch):
@@ -625,6 +628,32 @@ def test_run_analyze_host_flag_limits_one_host(tmp_path: Path, monkeypatch):
     summary = (out_dir / "summary.md").read_text(encoding="utf-8")
     assert "対象ホスト: `web2`" in summary
     assert "/api/foo" not in summary
+    scope = json.loads((out_dir / "scope.json").read_text(encoding="utf-8"))
+    assert scope["host"] == "web2"
+    assert scope["hosts"] == ["web2"]
 
     with pytest.raises(ValueError, match="web9"):
         run_analyze(raw_dir, host="web9")
+
+
+def test_cli_analyze_unknown_host_exits_nonzero(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    raw = tmp_path / "raw"
+    (raw / "web1").mkdir(parents=True)
+    (raw / "db1").mkdir(parents=True)
+    (raw / "web1" / "access.log").write_text(
+        "uri:/api/foo\trequest_time:1.0\n", encoding="utf-8"
+    )
+    (raw / "db1" / "mysql-slow.log").write_text(
+        "# Query_time: 1.00\nSELECT 1;\n", encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(
+        app, ["analyze", "--raw-dir", str(raw), "--host", "nope"]
+    )
+
+    assert result.exit_code != 0
+    assert "nope" in result.output
+    assert "web1" in result.output
+    assert "db1" in result.output
+    assert "Traceback" not in result.output

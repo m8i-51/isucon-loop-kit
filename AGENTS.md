@@ -30,7 +30,7 @@ Hard bans, inventory rules, and the report format: [`ansible/AGENTS.md`](ansible
 
 When `isucon.toml` has a `[compose]` table, the same loop targets a local compose project instead of SSH. See [examples/compose](examples/compose/README.md). Ansible playbooks stay the contest-host path and are not invoked for that config. Do not point `[compose]` at contest hosts.
 
-`pull` writes `out/raw/<timestamp>/<host>/` on both transports. Several web hosts each keep an `access.log`, and several DB hosts each keep a slow log. `analyze` and `pack` sum those files unless `--host <name>` is set.
+`pull` writes `out/raw/<timestamp>/<host>/` on both transports. Several web hosts each keep an `access.log`, and several DB hosts each keep a slow log. `analyze` and `pack` sum those files unless `--host <name>` is set. An unknown `--host` exits non-zero and lists the host names that exist. A plain `pack` uses the newest all-hosts analyze directory, or re-aggregates the latest raw logs when every saved analyze is host-limited. If pack still uses a host-limited directory, the header names that host and does not call it every host. Compose `bench` appends score, pass/fail, and the run timestamp to `out/bench-runs.jsonl`. `pack.md` shows the latest row at the top, or says the score is missing. The SSH bench command does not start a bench and does not append a row; pack still prints the section.
 
 `deploy` archives the requested git ref into `source_dest`, then runs `docker compose build` and `up -d --wait`. Go images bake the binary at build time, so a source edit is live only after that rebuild. Uncommitted files are left out of the image. `bench` runs the configured command with `docker compose run` on the bench service/profile.
 

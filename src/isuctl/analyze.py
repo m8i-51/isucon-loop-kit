@@ -615,6 +615,13 @@ def run_analyze(
         scope = f"対象ホスト: すべて（{listed}）"
     else:
         scope = None
+    # host is null when this directory summed every host. pack uses it to
+    # tell an all-hosts run from ``analyze --host``.
+    (analyze_dir / "scope.json").write_text(
+        json.dumps({"host": host, "hosts": named}, ensure_ascii=False, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
     per_host = list(alp_by_host.items()) if host is None and len(alp_by_host) > 1 else None
     summary = _write_summary(
         alp_data,

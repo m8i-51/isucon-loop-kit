@@ -156,6 +156,13 @@ def iter_host_logs(raw_dir: Path) -> dict[str, dict[str, Path]]:
     return per_host
 
 
+def format_unknown_host(host: str, known: list[str], *, kind: str) -> str:
+    """Error text for ``--host`` that always names the valid hosts."""
+    names = sorted({name for name in known if name})
+    listed = ", ".join(names) if names else "(なし)"
+    return f"ホスト {host} の{kind}がありません。あるホスト: {listed}"
+
+
 def select_host_logs(
     index: dict[str, dict[str, Path]], host: str | None
 ) -> dict[str, dict[str, Path]]:
@@ -164,11 +171,7 @@ def select_host_logs(
     if host in index:
         return {host: index[host]}
     known = [name for name in index if name]
+    message = format_unknown_host(host, known, kind="ログ")
     if not known:
-        raise ValueError(
-            f"ホスト {host} のログがありません。"
-            "ホスト別ディレクトリが無いので、--host なしで解析してください"
-        )
-    raise ValueError(
-        f"ホスト {host} のログがありません。あるホスト: {', '.join(known)}"
-    )
+        message += "。ホスト別ディレクトリが無いので、--host なしで解析してください"
+    raise ValueError(message)
