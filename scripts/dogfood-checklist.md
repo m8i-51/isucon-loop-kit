@@ -69,7 +69,7 @@ isuctl bench-note --note "dogfood run"   # スコアを対話で報告（また�
 ```
 
 - [ ] ベンチが完走（マッチング失敗は別途メモ）
-- [ ] `out/raw/*` に LTSV アクセス + slow ログがある
+- [ ] `out/raw/*/<ホスト名>/` に LTSV アクセスと slow ログがある（web / db が複数でもホストごとに残る）
 - [ ] `out/analyze/*` に alp / slow 出力がある
 - [ ] `out/pack.md` に見出しがある
 

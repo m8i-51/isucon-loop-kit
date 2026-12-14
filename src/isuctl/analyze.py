@@ -11,6 +11,12 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from isuctl.log_sources import (
+    ACCESS_LOG_NAME,
+    SLOW_LOG_NAMES,
+    iter_host_logs,
+    select_host_logs,
+)
 from isuctl.pack import normalize_alp_entry
 from isuctl.paths import out_dir
 
@@ -23,7 +29,6 @@ SQL_START_RE = re.compile(
     r"^\s*(SELECT|INSERT|UPDATE|DELETE|REPLACE)\b",
     re.IGNORECASE,
 )
-SLOW_LOG_NAMES = ("mysql-slow.log", "slow.log")
 PG_DURATION_RE = re.compile(
     r"duration:\s*([0-9.]+)\s*ms\s+"
     # "statement: SQL", "execute <unnamed>: SQL", or "execute stmtcache_…: SQL"
@@ -458,18 +463,30 @@ def _slow_query_notes(slow_kinds: list[str]) -> list[str]:
     return notes
 
 
+def _display_log(source_dir: Path, path: Path) -> str:
+    try:
+        return path.relative_to(source_dir).as_posix()
+    except ValueError:
+        return path.name
+
+
 def _write_summary(
     alp_data: list[dict[str, float | int | str]],
     *,
-    access_log: Path | None,
-    slow_logs: list[Path],
+    access_logs: list[str],
+    slow_logs: list[str],
     slow_kinds: list[str],
+    scope: str | None,
+    per_host: list[tuple[str, list[dict[str, float | int | str]]]] | None = None,
 ) -> str:
     lines = ["# 解析サマリ", ""]
-    if access_log is not None:
-        lines.append(f"- アクセスログ: `{access_log.name}`")
+    if scope:
+        lines.append(f"- {scope}")
+    if access_logs:
+        shown = ", ".join(f"`{name}`" for name in access_logs)
+        lines.append(f"- アクセスログ: {shown}")
     if slow_logs:
-        names = ", ".join(f"`{path.name}`" for path in slow_logs)
+        names = ", ".join(f"`{name}`" for name in slow_logs)
         lines.append(f"- slow ログ: {names}")
     lines.append("")
     lines.append("## 遅いエンドポイント（request_time 合計）")
@@ -484,6 +501,19 @@ def _write_summary(
         lines.append(
             f"| {rank} | `{uri}` | {count} | {sum_time:.3f} | {avg_time:.3f} |"
         )
+    if per_host:
+        lines.append("")
+        lines.append("## ホスト別")
+        lines.append("")
+        for name, rows in per_host:
+            if not rows:
+                lines.append(f"- `{name}`: アクセスログなし")
+                continue
+            top = rows[0]
+            lines.append(
+                f"- `{name}`: 先頭 `{top['uri']}` "
+                f"合計 {float(top['sum_time']):.3f}（{int(top['count'])} 回）"
+            )
     lines.append("")
     lines.append("## Slow Query メモ")
     lines.append("")
@@ -492,30 +522,36 @@ def _write_summary(
     return "\n".join(lines)
 
 
-def _present_slow_logs(source_dir: Path) -> list[Path]:
-    found: list[Path] = []
-    for name in SLOW_LOG_NAMES:
-        path = source_dir / name
-        if _has_log_content(path):
-            found.append(path)
-    return found
+def _slow_piece(source_dir: Path, slow_log: Path, text: str, *, headed: bool) -> str:
+    if not headed:
+        return text
+    rel = _display_log(source_dir, slow_log)
+    return f"# file: {rel}\n\n{text.rstrip()}\n"
 
 
-def _has_log_content(path: Path) -> bool:
-    return path.exists() and path.stat().st_size > 0
-
-
-def run_analyze(raw_dir: Path | None = None, *, allow_empty: bool = False) -> Path:
+def run_analyze(
+    raw_dir: Path | None = None,
+    *,
+    allow_empty: bool = False,
+    host: str | None = None,
+) -> Path:
     source_dir = raw_dir or _latest_raw_dir()
     if source_dir is None:
         raise ValueError("生ログディレクトリがありません。先に pull するか --raw-dir を指定してください")
 
-    access_log = source_dir / "access.log"
-    slow_logs = _present_slow_logs(source_dir)
-
-    has_access = _has_log_content(access_log)
-    has_slow = bool(slow_logs)
-    if not allow_empty and not has_access and not has_slow:
+    index = select_host_logs(iter_host_logs(source_dir), host)
+    access_logs = [
+        files[ACCESS_LOG_NAME]
+        for files in index.values()
+        if ACCESS_LOG_NAME in files
+    ]
+    slow_logs = [
+        files[name]
+        for files in index.values()
+        for name in SLOW_LOG_NAMES
+        if name in files
+    ]
+    if not allow_empty and not access_logs and not slow_logs:
         raise ValueError(
             "access.log / slow log の中身がありません。先に pull するか allow_empty を使ってください"
         )
@@ -524,35 +560,69 @@ def run_analyze(raw_dir: Path | None = None, *, allow_empty: bool = False) -> Pa
     analyze_dir = out_dir() / "analyze" / timestamp
     analyze_dir.mkdir(parents=True, exist_ok=True)
 
-    alp_data: list[dict[str, float | int | str]] = []
-    if has_access:
-        alp_data = _analyze_access(access_log)
+    alp_by_host: dict[str, list[dict[str, float | int | str]]] = {}
+    merged_rows: list[dict[str, float | int | str]] = []
+    for host_name, files in index.items():
+        access_log = files.get(ACCESS_LOG_NAME)
+        if access_log is None:
+            continue
+        rows = _analyze_access(access_log)
+        if host_name:
+            alp_by_host[host_name] = rows
+        merged_rows.extend(rows)
+    alp_data = _merge_by_normalized_uri(merged_rows) if merged_rows else []
     (analyze_dir / "alp.json").write_text(
         json.dumps(alp_data, indent=2) + "\n",
         encoding="utf-8",
     )
+    (analyze_dir / "alp-by-host.json").write_text(
+        json.dumps(alp_by_host, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
+    headed = len(slow_logs) > 1
     slow_parts: list[str] = []
+    slow_by_host: dict[str, str] = {}
     slow_kinds: list[str] = []
-    if has_slow:
-        multiple = len(slow_logs) > 1
-        for slow_log in slow_logs:
+    for host_name, files in index.items():
+        host_slows = [files[name] for name in SLOW_LOG_NAMES if name in files]
+        if not host_slows:
+            continue
+        parts: list[str] = []
+        for slow_log in host_slows:
             text, kind = _analyze_slow(slow_log)
             slow_kinds.append(kind)
-            if multiple:
-                slow_parts.append(f"# file: {slow_log.name}\n\n{text.rstrip()}\n")
-            else:
-                slow_parts.append(text)
+            parts.append(_slow_piece(source_dir, slow_log, text, headed=headed))
+        body = "\n".join(parts)
+        if host_name:
+            slow_by_host[host_name] = body
+        slow_parts.append(body)
+    if slow_parts:
         slow_txt = "\n".join(slow_parts)
     else:
         slow_txt = "# slow query ログなし\n"
     (analyze_dir / "slow.txt").write_text(slow_txt, encoding="utf-8")
+    (analyze_dir / "slow-by-host.json").write_text(
+        json.dumps(slow_by_host, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
+    named = [name for name in index if name]
+    if host:
+        scope = f"対象ホスト: `{host}`"
+    elif named:
+        listed = ", ".join(f"`{name}`" for name in named)
+        scope = f"対象ホスト: すべて（{listed}）"
+    else:
+        scope = None
+    per_host = list(alp_by_host.items()) if host is None and len(alp_by_host) > 1 else None
     summary = _write_summary(
         alp_data,
-        access_log=access_log if has_access else None,
-        slow_logs=slow_logs if has_slow else [],
+        access_logs=[_display_log(source_dir, path) for path in access_logs],
+        slow_logs=[_display_log(source_dir, path) for path in slow_logs],
         slow_kinds=slow_kinds,
+        scope=scope,
+        per_host=per_host,
     )
     (analyze_dir / "summary.md").write_text(summary, encoding="utf-8")
 

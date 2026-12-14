@@ -318,10 +318,62 @@ def _format_hypotheses(
     return "\n".join(lines) + "\n"
 
 
+def _read_object(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        return data
+    return {}
+
+
+def _known_hosts(source_dir: Path) -> list[str]:
+    names = set(_read_object(source_dir / "alp-by-host.json"))
+    names.update(_read_object(source_dir / "slow-by-host.json"))
+    return sorted(name for name in names if isinstance(name, str) and name)
+
+
+def _scope_line(host: str | None, known_hosts: list[str]) -> str:
+    if host:
+        return f"対象ホスト: `{host}`"
+    if known_hosts:
+        listed = ", ".join(f"`{name}`" for name in known_hosts)
+        return f"対象ホスト: すべて（{listed}）"
+    return "対象ホスト: すべて"
+
+
+def _load_host_slice(
+    source_dir: Path, host: str
+) -> tuple[list[dict[str, float | int | str]], str]:
+    alp_by = _read_object(source_dir / "alp-by-host.json")
+    slow_by = _read_object(source_dir / "slow-by-host.json")
+    if host not in alp_by and host not in slow_by:
+        known = sorted(
+            name
+            for name in set(alp_by) | set(slow_by)
+            if isinstance(name, str) and name
+        )
+        if not known:
+            raise ValueError(
+                "ホスト別の集計がありません。analyze を引き直すか、--host なしで pack してください"
+            )
+        raise ValueError(
+            f"ホスト {host} の集計がありません。あるホスト: {', '.join(known)}"
+        )
+    raw = alp_by.get(host, [])
+    rows = raw if isinstance(raw, list) else []
+    slow = slow_by.get(host, "")
+    slow_txt = slow if isinstance(slow, str) and slow else "# slow query ログなし\n"
+    return _normalize_alp_data(rows), slow_txt
+
+
 def _build_pack_md(
     alp_data: list[dict[str, float | int | str]],
     slow_txt: str,
     local_dir: Path,
+    *,
+    host: str | None,
+    known_hosts: list[str],
 ) -> str:
     sql_lines = _extract_sql_lines(slow_txt)
     table_names = _extract_table_names(sql_lines)
@@ -332,6 +384,8 @@ def _build_pack_md(
 
     sections = [
         "# ISUCON 分析パック",
+        "",
+        _scope_line(host, known_hosts),
         "",
         "## 遅いエンドポイント",
         "",
@@ -352,7 +406,12 @@ def _build_pack_md(
     return "\n".join(sections)
 
 
-def run_pack(config_path: Path, analyze_dir: Path | None = None) -> Path:
+def run_pack(
+    config_path: Path,
+    analyze_dir: Path | None = None,
+    *,
+    host: str | None = None,
+) -> Path:
     config = load_config(config_path)
     if analyze_dir is not None:
         if not analyze_dir.exists():
@@ -367,23 +426,32 @@ def run_pack(config_path: Path, analyze_dir: Path | None = None) -> Path:
                 "analyze ディレクトリがありません。先に analyze するか --analyze-dir を指定してください"
             )
 
-    alp_path = source_dir / "alp.json"
-    slow_path = source_dir / "slow.txt"
-    alp_data: list[dict[str, float | int | str]] = []
-    if alp_path.exists():
-        raw = json.loads(alp_path.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            alp_data = _normalize_alp_data(raw)
-
-    slow_txt = ""
-    if slow_path.exists():
-        slow_txt = slow_path.read_text(encoding="utf-8")
+    known_hosts = _known_hosts(source_dir)
+    if host:
+        alp_data, slow_txt = _load_host_slice(source_dir, host)
+    else:
+        alp_path = source_dir / "alp.json"
+        slow_path = source_dir / "slow.txt"
+        alp_data = []
+        if alp_path.exists():
+            raw = json.loads(alp_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                alp_data = _normalize_alp_data(raw)
+        slow_txt = ""
+        if slow_path.exists():
+            slow_txt = slow_path.read_text(encoding="utf-8")
 
     local_dir = Path(config.project.local_dir).expanduser()
     if not local_dir.is_absolute():
         local_dir = (Path.cwd() / local_dir).resolve()
 
-    pack_content = _build_pack_md(alp_data, slow_txt, local_dir)
+    pack_content = _build_pack_md(
+        alp_data,
+        slow_txt,
+        local_dir,
+        host=host,
+        known_hosts=known_hosts,
+    )
     pack_path = out_dir() / "pack.md"
     pack_path.parent.mkdir(parents=True, exist_ok=True)
     pack_path.write_text(pack_content, encoding="utf-8")

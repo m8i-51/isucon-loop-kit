@@ -51,9 +51,11 @@ class DockerFake:
     def __init__(self) -> None:
         self.calls: list[tuple[list[str], str | None, bool]] = []
         self.files: dict[str, str] = {}
+        self.files_by_service: dict[tuple[str, str], str] = {}
         self.exists: set[str] = set()
         self.globs: dict[str, str] = {}
         self.logs = ""
+        self.logs_by_service: dict[str, str] = {}
         self.ps = ""
         self.by_service: dict[str, str] = {}
         self.sql: dict[str, str] = {}
@@ -90,16 +92,19 @@ class DockerFake:
             service = _exec_service(args)
             stdout = self.by_service.get(service, "")
         elif sub == "logs":
-            stdout = self.logs
+            service = args[-1] if args else ""
+            stdout = self.logs_by_service.get(service, self.logs)
         elif sub == "ps":
             stdout = self.ps
         elif sub == "cp":
             src, dest = args[-2], args[-1]
             if ":" in src and ":" not in dest:
-                remote = src.split(":", 1)[1]
+                service, remote = src.split(":", 1)
                 target = Path(dest)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                content = self.files.get(remote, "copied\n")
+                content = self.files_by_service.get(
+                    (service, remote), self.files.get(remote, "copied\n")
+                )
                 if target.exists() and target.is_dir():
                     (target / "app.py").write_text(content, encoding="utf-8")
                     (target / "noise.log").write_text("noise\n", encoding="utf-8")
@@ -376,8 +381,8 @@ def test_pull_copies_access_log_and_stderr_slow(
 
     monkeypatch.setattr("isuctl.pull.run_ssh", fail_ssh)
     raw = run_pull(path)
-    assert "request_time:0.2" in (raw / "access.log").read_text(encoding="utf-8")
-    assert "duration:" in (raw / "slow.log").read_text(encoding="utf-8")
+    assert "request_time:0.2" in (raw / "web1" / "access.log").read_text(encoding="utf-8")
+    assert "duration:" in (raw / "db1" / "slow.log").read_text(encoding="utf-8")
     assert any(_subcommand(call[0]) == "logs" for call in fake.calls)
     logs = next(call[0] for call in fake.calls if _subcommand(call[0]) == "logs")
     assert "--no-color" in logs and "--no-log-prefix" in logs and "db" in logs
@@ -401,7 +406,7 @@ def test_pull_resolves_postgres_glob_then_copies(
     )
     _patch_docker(monkeypatch, fake)
     raw = pull_compose(path)
-    assert "duration: 3.0 ms" in (raw / "slow.log").read_text(encoding="utf-8")
+    assert "duration: 3.0 ms" in (raw / "db1" / "slow.log").read_text(encoding="utf-8")
     copied = [
         call[0][-2]
         for call in fake.calls
@@ -424,7 +429,102 @@ def test_pull_converts_apache_microseconds(
     fake.files["/var/log/apache2/access.log"] = "request_time:1500000\turi:/a\n"
     _patch_docker(monkeypatch, fake)
     raw = run_pull(path)
-    assert "request_time:1.500000" in (raw / "access.log").read_text(encoding="utf-8")
+    assert "request_time:1.500000" in (raw / "web1" / "access.log").read_text(encoding="utf-8")
+
+
+def test_pull_keeps_each_web_host_access_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    hosts = _hosts()
+    hosts.append(
+        Host(
+            name="web2",
+            host="web2",
+            role=["web"],
+            transport="compose",
+            service="web2",
+            access_log="/var/log/nginx/access.ltsv.log",
+        )
+    )
+    path = _write_compose(tmp_path, hosts=hosts)
+    fake = DockerFake()
+    remote = "/var/log/nginx/access.ltsv.log"
+    fake.exists.add(remote)
+    fake.files_by_service[(hosts[1].service, remote)] = "uri:/from-web1\trequest_time:0.1\n"
+    fake.files_by_service[("web2", remote)] = "uri:/from-web2\trequest_time:0.2\n"
+    fake.logs = "duration: 1.0 ms statement: SELECT 1\n"
+    _patch_docker(monkeypatch, fake)
+    raw = run_pull(path)
+    assert "uri:/from-web1" in (raw / "web1" / "access.log").read_text(encoding="utf-8")
+    assert "uri:/from-web2" in (raw / "web2" / "access.log").read_text(encoding="utf-8")
+    assert not (raw / "access.log").exists()
+
+
+def test_pull_keeps_each_db_host_slow_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    slow = "/var/log/mysql/mysql-slow.log"
+    hosts = [
+        Host(
+            name="db1",
+            host="db",
+            role=["db"],
+            transport="compose",
+            service="db",
+            db_kind="mysql",
+            slow_log=slow,
+            slow_log_via="file",
+        ),
+        Host(
+            name="db2",
+            host="db2",
+            role=["db"],
+            transport="compose",
+            service="db2",
+            db_kind="mysql",
+            slow_log=slow,
+            slow_log_via="file",
+        ),
+    ]
+    path = _write_compose(tmp_path, hosts=hosts)
+    fake = DockerFake()
+    fake.exists.add(slow)
+    fake.files_by_service[("db", slow)] = "# Query_time: 1.0\nSELECT 1;\n"
+    fake.files_by_service[("db2", slow)] = "# Query_time: 2.0\nSELECT 2;\n"
+    _patch_docker(monkeypatch, fake)
+    raw = pull_compose(path)
+    assert "SELECT 1" in (raw / "db1" / "mysql-slow.log").read_text(encoding="utf-8")
+    assert "SELECT 2" in (raw / "db2" / "mysql-slow.log").read_text(encoding="utf-8")
+    assert not (raw / "mysql-slow.log").exists()
+
+
+def test_pull_keeps_each_db_host_stderr_slow_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    hosts = _hosts()
+    hosts.append(
+        Host(
+            name="db2",
+            host="db2",
+            role=["db"],
+            transport="compose",
+            service="db2",
+            db_kind="postgres",
+            slow_log_via="stderr",
+        )
+    )
+    path = _write_compose(tmp_path, hosts=hosts)
+    fake = DockerFake()
+    fake.logs_by_service["db"] = "duration: 1.0 ms statement: SELECT 1\n"
+    fake.logs_by_service["db2"] = "duration: 2.0 ms statement: SELECT 2\n"
+    _patch_docker(monkeypatch, fake)
+    raw = pull_compose(path)
+    assert "SELECT 1" in (raw / "db1" / "slow.log").read_text(encoding="utf-8")
+    assert "SELECT 2" in (raw / "db2" / "slow.log").read_text(encoding="utf-8")
+    assert not (raw / "slow.log").exists()
 
 
 def test_pull_stderr_fallback_requires_slow_marker(

@@ -10,7 +10,8 @@ from typer.testing import CliRunner
 from isuctl.analyze import SLOW_LOG_NAMES
 from isuctl.cli import app
 from isuctl.config import Host, IsuconConfig, ProjectConfig, SshConfig, save_config
-from isuctl.pull import REMOTE_LOG_PATHS, _newest_match_script, run_pull
+from isuctl.log_sources import REMOTE_LOG_PATHS
+from isuctl.pull import _newest_match_script, run_pull
 
 
 def _write_config(tmp_path: Path, *, hosts: list[Host]) -> Path:
@@ -61,8 +62,8 @@ def test_run_pull_copies_existing_logs(tmp_path: Path, monkeypatch):
         raw_dir = run_pull(cfg_path)
 
     assert raw_dir == tmp_path / "out" / "raw" / "20260809-120000"
-    assert (raw_dir / "access.log").exists()
-    assert (raw_dir / "mysql-slow.log").exists()
+    assert (raw_dir / "app1" / "access.log").exists()
+    assert (raw_dir / "app1" / "mysql-slow.log").exists()
     remote_paths = [r for r, _ in rsync_calls]
     assert "/var/log/nginx/access.ltsv.log" in remote_paths
     assert "/var/log/nginx/access.log" not in remote_paths
@@ -70,7 +71,7 @@ def test_run_pull_copies_existing_logs(tmp_path: Path, monkeypatch):
     assert "/var/log/httpd/access_log" not in remote_paths
     assert "/var/log/mysql/mysql-slow.log" in remote_paths
     assert "/tmp/mysql-slow.log" not in remote_paths
-    assert not (raw_dir / "slow.log").exists()
+    assert not (raw_dir / "app1" / "slow.log").exists()
 
 
 def test_run_pull_requires_hosts(tmp_path: Path):
@@ -167,7 +168,7 @@ def test_run_pull_falls_back_to_sudo_copy_on_permission_denied(
         dt.now.return_value.strftime.return_value = "20260809-130000"
         raw_dir = run_pull(cfg_path)
 
-    assert (raw_dir / "access.log").read_text(encoding="utf-8") == "ok"
+    assert (raw_dir / "app1" / "access.log").read_text(encoding="utf-8") == "ok"
     assert any("sudo cp" in cmd for cmd in ssh_cmds)
     assert any(p.startswith("/tmp/isuctl-pull-") for p in rsync_calls)
 
@@ -268,13 +269,13 @@ def test_run_pull_collects_apache_and_postgres_logs(tmp_path: Path, monkeypatch)
             "/var/log/postgresql/*.log": "/var/log/postgresql/postgresql-16-main.log",
         },
     )
-    assert (raw_dir / "access.log").read_text(encoding="utf-8") == (
+    assert (raw_dir / "app1" / "access.log").read_text(encoding="utf-8") == (
         "from /var/log/apache2/access.log\n"
     )
-    assert (raw_dir / "slow.log").read_text(encoding="utf-8") == (
+    assert (raw_dir / "app1" / "slow.log").read_text(encoding="utf-8") == (
         "from /var/log/postgresql/postgresql-16-main.log\n"
     )
-    assert not (raw_dir / "mysql-slow.log").exists()
+    assert not (raw_dir / "app1" / "mysql-slow.log").exists()
     assert "/var/log/nginx/access.ltsv.log" not in rsync_calls
     assert "/var/log/httpd/access_log" not in rsync_calls
     assert "/var/log/postgresql/postgresql-16-main.log" in rsync_calls
@@ -288,8 +289,8 @@ def test_run_pull_collects_httpd_access_log(tmp_path: Path, monkeypatch):
         glob_hits={},
     )
     assert rsync_calls == ["/var/log/httpd/access_log"]
-    assert (raw_dir / "access.log").read_text(encoding="utf-8").startswith("from ")
-    assert not (raw_dir / "slow.log").exists()
+    assert (raw_dir / "app1" / "access.log").read_text(encoding="utf-8").startswith("from ")
+    assert not (raw_dir / "app1" / "slow.log").exists()
 
 
 def test_run_pull_keeps_mysql_and_postgres_slow_logs(tmp_path: Path, monkeypatch):
@@ -305,5 +306,89 @@ def test_run_pull_keeps_mysql_and_postgres_slow_logs(tmp_path: Path, monkeypatch
     )
     assert "/var/log/mysql/mysql-slow.log" in rsync_calls
     assert "/var/lib/postgresql/16/main/log/postgresql-2026-08-09.log" in rsync_calls
-    assert (raw_dir / "mysql-slow.log").exists()
-    assert (raw_dir / "slow.log").exists()
+    assert (raw_dir / "app1" / "mysql-slow.log").exists()
+    assert (raw_dir / "app1" / "slow.log").exists()
+
+
+def test_run_pull_keeps_each_web_host_access_log(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg_path = _write_config(
+        tmp_path,
+        hosts=[
+            Host(name="web1", host="10.0.0.1", role=["web"]),
+            Host(name="web2", host="10.0.0.2", role=["web"]),
+        ],
+    )
+
+    def fake_ssh(ssh, host, cmd, check=True):
+        rc = 1
+        if "test -e" in cmd and "access.ltsv.log" in cmd:
+            rc = 0
+
+        class R:
+            returncode = rc
+            stdout = ""
+            stderr = ""
+
+        return R()
+
+    def fake_rsync(ssh, host, remote_file, local_file):
+        local_file.parent.mkdir(parents=True, exist_ok=True)
+        local_file.write_text(f"{host.name}\n", encoding="utf-8")
+
+    with (
+        patch("isuctl.pull.run_ssh", side_effect=fake_ssh),
+        patch("isuctl.pull.rsync_file_from_remote", side_effect=fake_rsync),
+        patch("isuctl.pull.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-150000"
+        raw_dir = run_pull(cfg_path)
+
+    assert (raw_dir / "web1" / "access.log").read_text(encoding="utf-8") == "web1\n"
+    assert (raw_dir / "web2" / "access.log").read_text(encoding="utf-8") == "web2\n"
+    assert not (raw_dir / "access.log").exists()
+
+
+def test_run_pull_keeps_each_db_host_slow_log(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg_path = _write_config(
+        tmp_path,
+        hosts=[
+            Host(name="db1", host="10.0.0.3", role=["db"]),
+            Host(name="db2", host="10.0.0.4", role=["db"]),
+        ],
+    )
+
+    def fake_ssh(ssh, host, cmd, check=True):
+        rc = 1
+        slow_path = shlex.quote("/var/log/mysql/mysql-slow.log")
+        if "for f in " in cmd or ("test -e" in cmd and cmd.endswith(slow_path)):
+            rc = 0
+
+        class R:
+            returncode = rc
+            stdout = ""
+            stderr = ""
+
+        return R()
+
+    def fake_rsync(ssh, host, remote_file, local_file):
+        local_file.parent.mkdir(parents=True, exist_ok=True)
+        local_file.write_text(f"{host.name} {remote_file}\n", encoding="utf-8")
+
+    with (
+        patch("isuctl.pull.run_ssh", side_effect=fake_ssh),
+        patch("isuctl.pull.rsync_file_from_remote", side_effect=fake_rsync),
+        patch("isuctl.pull.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-150001"
+        raw_dir = run_pull(cfg_path)
+
+    db1 = (raw_dir / "db1" / "mysql-slow.log").read_text(encoding="utf-8")
+    db2 = (raw_dir / "db2" / "mysql-slow.log").read_text(encoding="utf-8")
+    assert db1.startswith("db1 ")
+    assert db2.startswith("db2 ")
+    assert db1 != db2
+    assert not (raw_dir / "mysql-slow.log").exists()
+    assert not (raw_dir / "db1" / "slow.log").exists()
+    assert not (raw_dir / "db2" / "slow.log").exists()

@@ -189,8 +189,71 @@ def test_cli_pack_command(tmp_path: Path, monkeypatch):
         )
 
     assert result.exit_code == 0
-    run_pack_mock.assert_called_once_with(cfg_path, analyze_dir)
+    run_pack_mock.assert_called_once_with(cfg_path, analyze_dir, host=None)
     assert "パック出力" in result.stdout
+
+
+def test_run_pack_aggregates_by_default_and_filters_host(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    analyze_dir = tmp_path / "out" / "analyze" / "20260809-130000"
+    analyze_dir.mkdir(parents=True)
+    (analyze_dir / "alp.json").write_text(
+        json.dumps(
+            [{"uri": "/api/foo", "count": 3, "sum_time": 3.0, "avg_time": 1.0}]
+        ),
+        encoding="utf-8",
+    )
+    (analyze_dir / "alp-by-host.json").write_text(
+        json.dumps(
+            {
+                "web1": [
+                    {"uri": "/api/foo", "count": 1, "sum_time": 1.0, "avg_time": 1.0}
+                ],
+                "web2": [
+                    {"uri": "/api/foo", "count": 2, "sum_time": 2.0, "avg_time": 1.0}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (analyze_dir / "slow.txt").write_text(
+        "# file: db1/mysql-slow.log\n\nSELECT * FROM alpha;\n"
+        "# file: db2/mysql-slow.log\n\nSELECT * FROM beta;\n",
+        encoding="utf-8",
+    )
+    (analyze_dir / "slow-by-host.json").write_text(
+        json.dumps(
+            {
+                "db1": "SELECT * FROM alpha;\n",
+                "db2": "SELECT * FROM beta;\n",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_path = _write_config(tmp_path, work)
+    content = run_pack(cfg_path, analyze_dir).read_text(encoding="utf-8")
+    assert "対象ホスト: すべて" in content
+    assert "`web1`" in content
+    assert "`web2`" in content
+    assert "| 1 | `/api/foo` | 3 |" in content
+    assert "alpha" in content
+    assert "beta" in content
+
+    one = run_pack(cfg_path, analyze_dir, host="web1").read_text(encoding="utf-8")
+    assert "対象ホスト: `web1`" in one
+    assert "| 1 | `/api/foo` | 1 |" in one
+    assert "alpha" not in one
+    assert "beta" not in one
+
+    db_only = run_pack(cfg_path, analyze_dir, host="db2").read_text(encoding="utf-8")
+    assert "beta" in db_only
+    assert "alpha" not in db_only
+    with pytest.raises(ValueError, match="web9"):
+        run_pack(cfg_path, analyze_dir, host="web9")
 
 
 def test_find_schema_file_accepts_numbered_schema(tmp_path: Path):

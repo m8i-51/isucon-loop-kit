@@ -60,7 +60,7 @@ Python 3.12+ で実装する。当日アプリと同じ感覚でメンテでき�
 | `snapshot` | サーバ側の復元ポイント（tar または git） |
 | `bootstrap` | alp 向け nginx ログ、slow query、Python 計測フック、権限など初手一式 |
 | `deploy` | rsync 同期 → 必要なら migrate → app 再起動 |
-| `pull` | access.log / slow.log / app 計測ログ / スコアメモをローカルへ |
+| `pull` | access.log / slow.log を `out/raw/<時刻>/<ホスト名>/` へ。複数 web / db でも上書きしない |
 | `analyze` | alp・pt-query-digest（または同等）を実行し `out/` に正規化 |
 | `pack` | Cursor 用にボトルネック要約＋関連ファイル候補を 1 パック化 |
 | `bench-note` | ベンチ後にユーザーがスコアを報告し履歴に追記（前回/最高と比較、低下時は確認） |

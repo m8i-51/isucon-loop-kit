@@ -27,7 +27,16 @@ from isuctl.config import (
     save_config,
 )
 from isuctl.hostsutil import primary_host
-from isuctl.log_sources import REMOTE_LOG_PATHS, _is_glob, _newest_match_script
+from isuctl.log_sources import (
+    SLOW_LOG_NAMES,
+    _is_glob,
+    _newest_match_script,
+    access_candidates,
+    host_log_path,
+    log_hosts,
+    require_distinct_host_dirs,
+    slow_candidates,
+)
 from isuctl.paths import mark_ready, out_dir
 from isuctl.probe import interpret_probe_stdout
 from isuctl.remote import RemoteError
@@ -329,49 +338,11 @@ def _resolve_remote(client: ComposeClient, host: Host, pattern: str) -> str | No
     return None
 
 
-def _log_hosts(config: IsuconConfig) -> tuple[list[Host], list[Host]]:
-    web = [host for host in config.hosts if "web" in host.role or host.access_log]
-    db = [
-        host
-        for host in config.hosts
-        if "db" in host.role or host.slow_log or host.slow_log_via == "stderr"
-    ]
-    if not web and not db:
-        primary = primary_host(config.hosts)
-        return [primary], [primary]
-    return web, db
-
-
-def _access_candidates(host: Host) -> list[tuple[str, str]]:
-    items: list[tuple[str, str]] = []
-    if host.access_log:
-        items.append((host.access_log, "access.log"))
-    items.extend(
-        (pattern, name) for pattern, name in REMOTE_LOG_PATHS if name == "access.log"
+def _host_has_slow(pulled: set[tuple[str, str]], host_name: str) -> bool:
+    return any(
+        name == host_name and local_name in SLOW_LOG_NAMES
+        for name, local_name in pulled
     )
-    return items
-
-
-def _slow_name(host: Host, pattern: str) -> str:
-    if host.db_kind == "mysql" or "mysql" in pattern:
-        return "mysql-slow.log"
-    if host.db_kind == "postgres" or "postgres" in pattern or "pgsql" in pattern:
-        return "slow.log"
-    return "slow.log"
-
-
-def _slow_candidates(host: Host) -> list[tuple[str, str]]:
-    items: list[tuple[str, str]] = []
-    if host.slow_log:
-        items.append((host.slow_log, _slow_name(host, host.slow_log)))
-    items.extend(
-        (pattern, name) for pattern, name in REMOTE_LOG_PATHS if name != "access.log"
-    )
-    return items
-
-
-def _has_slow(pulled: set[str]) -> bool:
-    return "mysql-slow.log" in pulled or "slow.log" in pulled
 
 
 def _looks_like_slow(text: str) -> bool:
@@ -392,7 +363,7 @@ def _pull_stderr(
     client: ComposeClient,
     host: Host,
     raw_dir: Path,
-    pulled: set[str],
+    pulled: set[tuple[str, str]],
     *,
     require_marker: bool,
 ) -> None:
@@ -405,10 +376,13 @@ def _pull_stderr(
     if require_marker and not _looks_like_slow(text):
         return
     local_name = _stderr_local_name(host, text)
-    if local_name in pulled:
+    key = (host.name, local_name)
+    if key in pulled:
         return
-    (raw_dir / local_name).write_text(text, encoding="utf-8")
-    pulled.add(local_name)
+    dest = host_log_path(raw_dir, host.name, local_name)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+    pulled.add(key)
 
 
 def pull_compose(config_path: Path) -> Path:
@@ -419,16 +393,18 @@ def pull_compose(config_path: Path) -> Path:
     raw_dir = out_dir() / "raw" / timestamp
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    pulled: set[str] = set()
-    web_hosts, db_hosts = _log_hosts(config)
+    pulled: set[tuple[str, str]] = set()
+    web_hosts, db_hosts = log_hosts(config)
+    require_distinct_host_dirs([*web_hosts, *db_hosts])
     for host in web_hosts:
-        for pattern, local_name in _access_candidates(host):
-            if local_name in pulled:
+        for pattern, local_name in access_candidates(host):
+            key = (host.name, local_name)
+            if key in pulled:
                 break
             remote = _resolve_remote(client, host, pattern)
             if remote is None:
                 continue
-            dest = raw_dir / local_name
+            dest = host_log_path(raw_dir, host.name, local_name)
             client.cp_from(host.service, remote, dest)
             if host.access_time_unit != "s":
                 original = dest.read_text(encoding="utf-8", errors="replace")
@@ -436,22 +412,24 @@ def pull_compose(config_path: Path) -> Path:
                     convert_ltsv_request_time(original, host.access_time_unit),
                     encoding="utf-8",
                 )
-            pulled.add(local_name)
+            pulled.add(key)
             break
 
     for host in db_hosts:
         if host.slow_log_via == "stderr":
             _pull_stderr(client, host, raw_dir, pulled, require_marker=False)
             continue
-        for pattern, local_name in _slow_candidates(host):
-            if local_name in pulled:
+        for pattern, local_name in slow_candidates(host):
+            key = (host.name, local_name)
+            if key in pulled:
                 continue
             remote = _resolve_remote(client, host, pattern)
             if remote is None:
                 continue
-            client.cp_from(host.service, remote, raw_dir / local_name)
-            pulled.add(local_name)
-        if not _has_slow(pulled):
+            dest = host_log_path(raw_dir, host.name, local_name)
+            client.cp_from(host.service, remote, dest)
+            pulled.add(key)
+        if not _host_has_slow(pulled, host.name):
             _pull_stderr(client, host, raw_dir, pulled, require_marker=True)
 
     if not pulled:
