@@ -56,56 +56,56 @@ SYNC_EXCLUDES = (
     "tmp",
 )
 
-# Language sources and manifests. A runtime image with only a binary
-# does not match, so sync-down can fall back to project_dir/source_dest.
-_SOURCE_SUFFIXES = frozenset(
-    {
-        ".go",
-        ".py",
-        ".rb",
-        ".js",
-        ".mjs",
-        ".cjs",
-        ".ts",
-        ".tsx",
-        ".jsx",
-        ".php",
-        ".rs",
-        ".java",
-        ".kt",
-        ".c",
-        ".cc",
-        ".cpp",
-        ".h",
-        ".hpp",
-        ".cs",
-        ".ex",
-        ".exs",
-        ".erl",
-        ".sql",
-        ".html",
-        ".css",
-        ".scss",
-        ".sh",
-    }
-)
-_SOURCE_NAMES = frozenset(
-    {
-        "go.mod",
-        "go.sum",
-        "package.json",
-        "Cargo.toml",
-        "Gemfile",
-        "composer.json",
-        "pyproject.toml",
-        "requirements.txt",
-        "Makefile",
-        "Dockerfile",
-        "Gemfile.lock",
-        "package-lock.json",
-    }
-)
+# Build manifests and implementation files. SQL, shell, and static assets
+# alone are auxiliary: a runtime image that has only those falls back to
+# project_dir/source_dest. JS counts as Node source unless it sits only
+# under static asset directories.
+_MANIFEST_KINDS = {
+    "go.mod": "go",
+    "go.sum": "go",
+    "package.json": "node",
+    "package-lock.json": "node",
+    "composer.json": "php",
+    "composer.lock": "php",
+    "Gemfile": "ruby",
+    "Gemfile.lock": "ruby",
+    "Cargo.toml": "rust",
+    "Cargo.lock": "rust",
+    "pyproject.toml": "python",
+    "requirements.txt": "python",
+    "Pipfile": "python",
+    "setup.py": "python",
+    "setup.cfg": "python",
+    "pom.xml": "java",
+    "build.gradle": "java",
+    "build.gradle.kts": "java",
+    "mix.exs": "elixir",
+}
+_IMPL_SUFFIX_KINDS = {
+    ".go": "go",
+    ".py": "python",
+    ".rb": "ruby",
+    ".php": "php",
+    ".rs": "rust",
+    ".java": "java",
+    ".kt": "java",
+    ".c": "native",
+    ".cc": "native",
+    ".cpp": "native",
+    ".h": "native",
+    ".hpp": "native",
+    ".cs": "dotnet",
+    ".ex": "elixir",
+    ".exs": "elixir",
+    ".erl": "erlang",
+    ".ts": "node",
+    ".tsx": "node",
+    ".jsx": "node",
+}
+_JS_SUFFIXES = frozenset({".js", ".mjs", ".cjs"})
+_ASSET_DIR_NAMES = frozenset({"static", "public", "assets", "www", "dist"})
 _SECRET_KEY_NAMES = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
+_READY_MARKER_NAME = ".isucon-ready"
 
 COMPOSE_PROBE = """APP_DIR=""
 for d in /home/isucon/webapp /home/isucon/isunum /home/isucon /src /app; do
@@ -579,26 +579,50 @@ def _prune(root: Path) -> None:
             path.unlink(missing_ok=True)
 
 
-def _looks_like_source(path: Path) -> bool:
-    name = path.name
-    if name in _SOURCE_NAMES:
-        return True
-    return path.suffix.lower() in _SOURCE_SUFFIXES
+def _under_asset_dir(dir_parts: tuple[str, ...]) -> bool:
+    return any(part.lower() in _ASSET_DIR_NAMES for part in dir_parts)
 
 
-def _tree_has_source(root: Path) -> bool:
+def _file_source_kinds(path: Path, dir_parts: tuple[str, ...]) -> set[str]:
+    kinds: set[str] = set()
+    manifest = _MANIFEST_KINDS.get(path.name)
+    if manifest:
+        kinds.add(manifest)
+    suffix = path.suffix.lower()
+    impl = _IMPL_SUFFIX_KINDS.get(suffix)
+    if impl:
+        kinds.add(impl)
+    if suffix in _JS_SUFFIXES and not _under_asset_dir(dir_parts):
+        kinds.add("node")
+    return kinds
+
+
+def _source_kinds(root: Path) -> set[str]:
+    kinds: set[str] = set()
     if not root.is_dir():
-        return False
+        return kinds
     for path in root.rglob("*"):
-        if _excluded_name(path.name):
+        if any(_excluded_name(part) for part in path.relative_to(root).parts):
             continue
         try:
-            is_file = path.is_file()
+            if not path.is_file():
+                continue
         except OSError:
             continue
-        if is_file and _looks_like_source(path):
-            return True
-    return False
+        dir_parts = path.relative_to(root).parts[:-1]
+        kinds.update(_file_source_kinds(path, dir_parts))
+    return kinds
+
+
+def _tree_has_source(root: Path, hint: Path | None = None) -> bool:
+    kinds = _source_kinds(root)
+    if not kinds:
+        return False
+    if hint is not None:
+        hint_kinds = _source_kinds(hint)
+        if hint_kinds and kinds.isdisjoint(hint_kinds):
+            return False
+    return True
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -633,6 +657,8 @@ def _copy_host_source(src: Path, dest: Path, project: Path) -> None:
             if _excluded_name(name):
                 continue
             if child.is_symlink():
+                rel = child.relative_to(src_resolved).as_posix()
+                print(f"シンボリックリンクをスキップしました: {rel}")
                 continue
             if not _is_within(child, project):
                 continue
@@ -737,13 +763,20 @@ def sync_down_compose(config_path: Path) -> Path:
         copied_from_container = True
     except RemoteError:
         copied_from_container = False
+    host_src: Path | None = None
+    if compose.source_dest.strip():
+        try:
+            host_src = _host_source_dir(compose, project)
+        except RemoteError:
+            host_src = None
     if copied_from_container:
         _prune(local_dir)
-        if _tree_has_source(local_dir):
+        if _tree_has_source(local_dir, hint=host_src):
             origin = f"コンテナ {host.service}:{host.remote_app_dir}"
     if not origin:
         _clear_dir_contents(local_dir)
-        host_src = _host_source_dir(compose, project)
+        if compose.source_dest.strip():
+            host_src = _host_source_dir(compose, project)
         if host_src is not None and _tree_has_source(host_src):
             before = _project_fingerprint(project)
             _copy_host_source(host_src, local_dir, project)
@@ -1080,6 +1113,15 @@ def _source_dest(project: Path, source_dest: str) -> Path:
     return dest
 
 
+def _porcelain_path(line: str) -> str:
+    if len(line) < 4:
+        return line.strip()
+    path = line[3:]
+    if path.startswith('"') and path.endswith('"'):
+        path = path[1:-1]
+    return path
+
+
 def _warn_dirty(local_dir: Path) -> None:
     if not (local_dir / ".git").exists():
         return
@@ -1089,12 +1131,88 @@ def _warn_dirty(local_dir: Path) -> None:
         capture_output=True,
     )
     stdout = result.stdout if isinstance(result.stdout, str) else ""
-    if stdout.strip():
+    dirty = [
+        line
+        for line in stdout.splitlines()
+        if line.strip() and _porcelain_path(line) != _READY_MARKER_NAME
+    ]
+    if dirty:
         print(
             "警告: 未コミットの変更はイメージに入りません。"
             "コミットしてから、その ref を --branch に渡してください。",
             file=sys.stderr,
         )
+
+
+def _preserve_copy(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_symlink():
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        os.symlink(os.readlink(src), dest)
+        return
+    if src.is_dir():
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(src, dest, symlinks=True)
+        return
+    shutil.copy2(src, dest, follow_symlinks=False)
+
+
+def _stash_skipped(dest: Path, stash: Path) -> None:
+    if not dest.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(dest, followlinks=False):
+        current = Path(dirpath)
+        for name in list(dirnames):
+            child = current / name
+            rel = child.relative_to(dest)
+            if child.is_symlink() or _excluded_name(name):
+                _preserve_copy(child, stash / rel)
+                dirnames.remove(name)
+        for name in filenames:
+            child = current / name
+            rel = child.relative_to(dest)
+            if child.is_symlink() or any(_excluded_name(part) for part in rel.parts):
+                _preserve_copy(child, stash / rel)
+
+
+def _restore_skipped(stash: Path, dest: Path) -> None:
+    if not stash.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(stash, followlinks=False):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(stash)
+        target_dir = dest / rel_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name in list(dirnames):
+            child = current / name
+            if child.is_symlink() or _excluded_name(name):
+                _preserve_copy(child, target_dir / name)
+                dirnames.remove(name)
+        for name in filenames:
+            _preserve_copy(current / name, target_dir / name)
+
+
+def _archive_has_source(local_dir: Path, ref: str) -> bool:
+    archive = _local_run(
+        ["git", "-C", str(local_dir), "archive", "--format=tar", ref],
+        capture_output=True,
+    )
+    if archive.returncode != 0:
+        raise RemoteError(f"git archive {ref} に失敗しました: {_process_text(archive.stderr)}")
+    payload = archive.stdout if isinstance(archive.stdout, bytes) else b""
+    with tempfile.TemporaryDirectory() as tmp:
+        extracted = _local_run(
+            ["tar", "-x", "-C", tmp],
+            input=payload,
+            capture_output=True,
+        )
+        if extracted.returncode != 0:
+            raise RemoteError(
+                "作業ツリーの確認に失敗しました: " + _process_text(extracted.stderr)
+            )
+        return _tree_has_source(Path(tmp))
 
 
 def _process_text(value: str | bytes | None) -> str:
@@ -1111,25 +1229,33 @@ def _export_ref(local_dir: Path, ref: str, dest: Path) -> None:
             f"git リポジトリではありません: {local_dir}。"
             "先に sync-down するか、アプリの checkout を local_dir に置いてください。"
         )
+    if not _archive_has_source(local_dir, ref):
+        raise RemoteError(
+            "作業ツリーにソースがありません。source_dest は変更していません。"
+        )
     archive = _local_run(
         ["git", "-C", str(local_dir), "archive", "--format=tar", ref],
         capture_output=True,
     )
     if archive.returncode != 0:
         raise RemoteError(f"git archive {ref} に失敗しました: {_process_text(archive.stderr)}")
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    payload = archive.stdout if isinstance(archive.stdout, bytes) else b""
-    extracted = _local_run(
-        ["tar", "-x", "-C", str(dest)],
-        input=payload,
-        capture_output=True,
-    )
-    if extracted.returncode != 0:
-        raise RemoteError(
-            "build context への展開に失敗しました: " + _process_text(extracted.stderr)
+    with tempfile.TemporaryDirectory() as stash_name:
+        stash = Path(stash_name)
+        _stash_skipped(dest, stash)
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        payload = archive.stdout if isinstance(archive.stdout, bytes) else b""
+        extracted = _local_run(
+            ["tar", "-x", "-C", str(dest)],
+            input=payload,
+            capture_output=True,
         )
+        if extracted.returncode != 0:
+            raise RemoteError(
+                "build context への展開に失敗しました: " + _process_text(extracted.stderr)
+            )
+        _restore_skipped(stash, dest)
 
 
 def _project_or_raise(compose: ComposeConfig, config_path: Path) -> Path:

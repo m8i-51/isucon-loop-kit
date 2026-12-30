@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -65,6 +66,7 @@ class DockerFake:
         self.bench_rc = 0
         self.dir_files: dict[str, str] | None = None
         self.dir_bytes: dict[str, bytes] | None = None
+        self.dir_empty_dirs: list[str] = []
         self.cp_fail: set[str] = set()
 
     def __call__(
@@ -125,9 +127,15 @@ class DockerFake:
                 if target.exists() and target.is_dir():
                     if self.dir_bytes is not None or self.dir_files is not None:
                         for name, payload in (self.dir_files or {}).items():
-                            (target / name).write_text(payload, encoding="utf-8")
+                            dest_file = target / name
+                            dest_file.parent.mkdir(parents=True, exist_ok=True)
+                            dest_file.write_text(payload, encoding="utf-8")
                         for name, payload in (self.dir_bytes or {}).items():
-                            (target / name).write_bytes(payload)
+                            dest_file = target / name
+                            dest_file.parent.mkdir(parents=True, exist_ok=True)
+                            dest_file.write_bytes(payload)
+                        for name in self.dir_empty_dirs:
+                            (target / name).mkdir(parents=True, exist_ok=True)
                     else:
                         (target / "app.py").write_text(content, encoding="utf-8")
                         (target / "noise.log").write_text("noise\n", encoding="utf-8")
@@ -1235,3 +1243,247 @@ def test_deploy_still_requires_branch(tmp_path: Path) -> None:
     path = _write_compose(tmp_path)
     with pytest.raises(DeployBlockedError, match="branch"):
         run_deploy(path, branch="  ")
+
+
+def _write_app_layout(tmp_path: Path) -> Path:
+    project = tmp_path / "stack"
+    src = project / "webapp" / "go"
+    src.mkdir(parents=True)
+    (project / "docker").mkdir()
+    (project / "docker" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    path = tmp_path / "isucon.toml"
+    hosts = _hosts()
+    hosts[0].remote_app_dir = "/app"
+    save_config(
+        path,
+        IsuconConfig(
+            project=ProjectConfig(name="practice", local_dir="./work"),
+            ssh=SshConfig(user="isucon", key="/tmp/k"),
+            compose=ComposeConfig(
+                project_dir=str(project),
+                file="compose.yaml",
+                project_name="practice",
+                build=["app"],
+                up=["web", "app", "db"],
+                source_dest="webapp/go",
+                bench_service="bench",
+                bench_profile="bench",
+                bench_command=["./bench", "-target", "http://web"],
+                db_name="practice",
+            ),
+            hosts=hosts,
+        ),
+    )
+    return path
+
+
+def _sql_only_container(fake: DockerFake) -> None:
+    fake.dir_empty_dirs = ["go"]
+    fake.dir_files = {
+        "sql/init.sh": "#!/bin/sh\n",
+        "sql/reset.sql": "SELECT 1;\n",
+    }
+
+
+def test_sync_down_sql_and_shell_are_not_container_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_app_layout(tmp_path)
+    src = tmp_path / "stack" / "webapp" / "go"
+    (src / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    (src / "go.mod").write_text("module example.com/app\n\ngo 1.23\n", encoding="utf-8")
+    fake = DockerFake()
+    _sql_only_container(fake)
+    _patch_docker(monkeypatch, fake)
+    local = run_sync_down(path)
+    out = capsys.readouterr().out
+    assert (local / "main.go").is_file()
+    assert (local / "go.mod").is_file()
+    assert "source_dest" in out
+    assert "コンテナ app:/app" not in out
+
+
+def test_sync_down_static_js_alone_is_not_container_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_app_layout(tmp_path)
+    src = tmp_path / "stack" / "webapp" / "go"
+    (src / "main.go").write_text("package main\n", encoding="utf-8")
+    (src / "go.mod").write_text("module example.com/app\n", encoding="utf-8")
+    fake = DockerFake()
+    fake.dir_files = {"static/app.js": "console.log(1)\n"}
+    _patch_docker(monkeypatch, fake)
+    local = run_sync_down(path)
+    assert (local / "main.go").is_file()
+    assert not (local / "static" / "app.js").exists()
+    assert "source_dest" in capsys.readouterr().out
+
+
+def test_sync_down_keeps_node_and_php_container_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    fake = DockerFake()
+    fake.dir_files = {
+        "package.json": '{"name":"app"}\n',
+        "server.js": "console.log('ok')\n",
+    }
+    _patch_docker(monkeypatch, fake)
+    local = run_sync_down(path)
+    assert (local / "server.js").read_text(encoding="utf-8") == "console.log('ok')\n"
+    assert "コンテナ app:/home/isucon/webapp" in capsys.readouterr().out
+
+    work = tmp_path / "work"
+    for child in list(work.iterdir()):
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    fake.dir_files = {"index.php": "<?php echo 'ok';\n"}
+    local = run_sync_down(path)
+    assert (local / "index.php").is_file()
+    assert "コンテナ app:/home/isucon/webapp" in capsys.readouterr().out
+
+
+def test_sync_down_auxiliary_only_without_host_source_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_app_layout(tmp_path)
+    fake = DockerFake()
+    _sql_only_container(fake)
+    fake.dir_files["static/app.js"] = "console.log(1)\n"
+    _patch_docker(monkeypatch, fake)
+    with pytest.raises(RemoteError, match="ソースが見つかりません"):
+        run_sync_down(path)
+    work = tmp_path / "work"
+    assert not (work / ".isucon-ready").exists()
+    assert not (work / ".git").exists()
+
+
+def test_sql_only_container_round_trip_keeps_go_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_app_layout(tmp_path)
+    src = tmp_path / "stack" / "webapp" / "go"
+    (src / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    (src / "go.mod").write_text("module example.com/app\n\ngo 1.23\n", encoding="utf-8")
+    fake = DockerFake()
+    _sql_only_container(fake)
+    _patch_docker(monkeypatch, fake)
+    run_sync_down(path)
+    run_deploy(path, branch="HEAD")
+    assert (src / "main.go").read_text(encoding="utf-8") == "package main\nfunc main() {}\n"
+    assert (src / "go.mod").is_file()
+
+
+def test_deploy_preserves_files_sync_down_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_app_layout(tmp_path)
+    src = tmp_path / "stack" / "webapp" / "go"
+    (src / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    (src / "go.mod").write_text("module example.com/app\n\ngo 1.23\n", encoding="utf-8")
+    (src / ".env").write_text("KEEP=1\n", encoding="utf-8")
+    (src / ".env.local").write_text("KEEP=2\n", encoding="utf-8")
+    (src / "cert.pem").write_text("CERT\n", encoding="utf-8")
+    (src / "id_ed25519").write_text("KEY\n", encoding="utf-8")
+    vendor = src / "vendor"
+    vendor.mkdir()
+    (vendor / "lib.txt").write_text("vendored\n", encoding="utf-8")
+    (src / "noise.log").write_text("log\n", encoding="utf-8")
+    tmp_dir = src / "tmp"
+    tmp_dir.mkdir()
+    (tmp_dir / "x").write_text("tmp\n", encoding="utf-8")
+    fake = DockerFake()
+    fake.dir_bytes = {"app": b"\x7fELF binary"}
+    _patch_docker(monkeypatch, fake)
+    run_sync_down(path)
+    work = tmp_path / "work"
+    (work / "main.go").unlink()
+    subprocess.run(["git", "add", "-A"], cwd=work, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-m",
+            "drop main",
+        ],
+        cwd=work,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    run_deploy(path, branch="HEAD")
+    assert not (src / "main.go").exists()
+    assert (src / "go.mod").is_file()
+    assert (src / ".env").read_text(encoding="utf-8") == "KEEP=1\n"
+    assert (src / ".env.local").read_text(encoding="utf-8") == "KEEP=2\n"
+    assert (src / "cert.pem").read_text(encoding="utf-8") == "CERT\n"
+    assert (src / "id_ed25519").read_text(encoding="utf-8") == "KEY\n"
+    assert (src / "vendor" / "lib.txt").read_text(encoding="utf-8") == "vendored\n"
+    assert (src / "noise.log").read_text(encoding="utf-8") == "log\n"
+    assert (src / "tmp" / "x").read_text(encoding="utf-8") == "tmp\n"
+
+
+def test_deploy_stops_when_working_tree_has_no_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_app_layout(tmp_path)
+    src = tmp_path / "stack" / "webapp" / "go"
+    (src / "main.go").write_text("package main\n", encoding="utf-8")
+    (src / "go.mod").write_text("module example.com/app\n", encoding="utf-8")
+    work = tmp_path / "work"
+    (work / "sql").mkdir(parents=True)
+    _git_commit(work, "sql/init.sh", "#!/bin/sh\n", "aux only")
+    (src / "keep.txt").write_text("stay\n", encoding="utf-8")
+    _patch_docker(monkeypatch, DockerFake())
+    with pytest.raises(DeployBlockedError, match="ソース"):
+        run_deploy(path, branch="HEAD")
+    assert (src / "main.go").read_text(encoding="utf-8") == "package main\n"
+    assert (src / "keep.txt").read_text(encoding="utf-8") == "stay\n"
+
+
+def test_deploy_does_not_warn_for_ready_marker_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    work = tmp_path / "work"
+    _git_commit(work, "main.go", "package main\n", "init")
+    mark_ready(work)
+    _patch_docker(monkeypatch, DockerFake())
+    run_deploy(path, branch="HEAD")
+    assert "未コミット" not in capsys.readouterr().err
+
+
+def test_sync_down_reports_skipped_internal_dir_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_app_layout(tmp_path)
+    src = tmp_path / "stack" / "webapp" / "go"
+    (src / "main.go").write_text("package main\n", encoding="utf-8")
+    (src / "go.mod").write_text("module example.com/app\n", encoding="utf-8")
+    shared = tmp_path / "stack" / "shared"
+    shared.mkdir()
+    (shared / "note.txt").write_text("inside\n", encoding="utf-8")
+    (src / "linked").symlink_to(shared)
+    fake = DockerFake()
+    fake.dir_bytes = {"app": b"\x7fELF binary"}
+    _patch_docker(monkeypatch, fake)
+    run_sync_down(path)
+    out = capsys.readouterr().out
+    assert "linked" in out
+    assert "スキップ" in out
+    assert not (tmp_path / "work" / "linked").exists()

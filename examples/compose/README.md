@@ -24,7 +24,7 @@ isuctl rollback --config examples/compose/isucon.example.toml --ref HEAD~1
 
 `past-problem/` は骨格です。過去問の compose に差し替えるときは、`service` 名とログのパス、`source_dest`（Dockerfile の `COPY` 元）をその問題に合わせます。Go のバイナリはイメージのビルド時に焼かれるので、コンテナの中のソースを直してもプロセスは変わりません。
 
-`sync-down` は自動で取得元を選びます。コンテナの `remote_app_dir` に言語のソース（`.go` や `go.mod` など）があれば、今まで通りコンテナから取ります。マルチステージで実行イメージがバイナリだけのときは、`project_dir` の `source_dest` を読みます。取得元は日本語で出します。どちらにもソースが無いときは終了コード 1 で止まり、作業ツリーを ready にせず、バイナリだけのコミットも残しません。`source_dest` は `deploy` と同じく `project_dir` 内の相対パスです。シンボリックリンクが `project_dir` の外を指すファイルはコピーしません。`.env` や `*.pem` は初回コミットに入れません。
+`sync-down` は自動で取得元を選びます。コンテナの `remote_app_dir` に、`source_dest` と同じ系統の実装ソースや `go.mod` / `package.json` などのビルドファイルがあれば、今まで通りコンテナから取ります。SQL、シェル、静的ファイルだけのときはソースと見なしません。マルチステージで実行イメージがバイナリや補助ファイルだけのときは、`project_dir` の `source_dest` を読みます。取得元は日本語で出します。どちらにもソースが無いときは終了コード 1 で止まり、作業ツリーを ready にせず、バイナリだけのコミットも残しません。`source_dest` は `deploy` と同じく `project_dir` 内の相対パスです。ディレクトリのシンボリックリンクは、`project_dir` の内側でもスキップしてその旨を出します。外を指すリンクはコピーしません。`.env` や `*.pem` は初回コミットに入れません。`deploy` は `sync-down` と同じ除外規則で、それらのファイルと `vendor` / `tmp` / `*.log` を `source_dest` に残します。作業ツリーにソースが無い `deploy` は `source_dest` を触る前に止まります。
 
 `local_dir` にすでにファイルがあるときの再実行は中止します。未コミットの変更もコミット履歴も残します。やり直すときは `local_dir` を退避してください。`deploy` が ref を build context に置いて `docker compose build` と `up -d --wait` します。未コミットの変更はイメージに入りません。
 

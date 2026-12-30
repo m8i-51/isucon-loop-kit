@@ -101,7 +101,7 @@ isuctl rollback --ref HEAD~1
 | bench | compose ネットワーク内で `docker compose run`（bench profile）。スコアと成否を `out/bench-runs.jsonl` へ |
 | analyze / pack / bench-note | 手元のファイルだけ |
 
-Go のアプリイメージはビルド時にバイナリを焼く。実行イメージにソースが無いときは、`sync-down` が `project_dir` の `source_dest` から作業ツリーを作る。コンテナにソースがある構成は今まで通りコンテナから取る。`local_dir` に既存の作業がある再実行は中止する。`deploy` の build と up が反映の入口で、未コミットの変更はイメージに入らない。web / db を作り直したら、測る前に `bootstrap` をもう一度実行する。
+Go のアプリイメージはビルド時にバイナリを焼く。実行イメージに実装ソースが無く、SQL や静的ファイルだけがあるときは、`sync-down` が `project_dir` の `source_dest` から作業ツリーを作る。コンテナに同じ系統のソースがある構成は今まで通りコンテナから取る。`deploy` は sync-down が飛ばす `.env` などを `source_dest` に残す。`local_dir` に既存の作業がある再実行は中止する。`deploy` の build と up が反映の入口で、未コミットの変更はイメージに入らない。web / db を作り直したら、測る前に `bootstrap` をもう一度実行する。
 
 macOS の Docker Desktop では、公開ポートへの同時接続がおおよそ 128 を超えると RST になる。macOS の somaxconn がこの上限で、Docker Desktop のポート転送がそれに従う。ベンチは compose ネットワークの内側で走らせる。`isuctl bench` が bench profile の service で、設定したコマンドを実行する。公開ポートに対してホストから `go run` したベンチは、この上限でスコアが落ちる。
 
