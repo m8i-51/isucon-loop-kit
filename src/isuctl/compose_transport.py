@@ -792,7 +792,8 @@ def sync_down_compose(config_path: Path) -> Path:
     if not origin:
         _clear_dir_contents(local_dir)
         raise _missing_source_error(host, compose)
-    _sync_optional(client, host, local_dir)
+    if origin.startswith("コンテナ "):
+        _sync_optional(client, host, local_dir)
     message = (
         "リモートからの初回同期"
         if origin.startswith("コンテナ ")
@@ -1146,17 +1147,38 @@ def _warn_dirty(local_dir: Path) -> None:
 
 def _preserve_copy(src: Path, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if src.is_symlink():
-        if dest.exists() or dest.is_symlink():
-            dest.unlink()
-        os.symlink(os.readlink(src), dest)
-        return
-    if src.is_dir():
-        if dest.exists():
-            shutil.rmtree(dest)
-        shutil.copytree(src, dest, symlinks=True)
-        return
-    shutil.copy2(src, dest, follow_symlinks=False)
+    try:
+        if src.is_symlink():
+            if dest.exists() or dest.is_symlink():
+                dest.unlink()
+            os.symlink(os.readlink(src), dest)
+            return
+        if src.is_dir():
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(src, dest, symlinks=True)
+            return
+        shutil.copy2(src, dest, follow_symlinks=False)
+    except PermissionError as exc:
+        raise RemoteError(f"除外ファイルを読めません: {src}") from exc
+
+
+def _collect_modes(root: Path) -> dict[str, int]:
+    modes: dict[str, int] = {}
+    if not root.exists():
+        return modes
+    modes["."] = root.stat().st_mode
+    for path in root.rglob("*"):
+        if path.is_dir() and not path.is_symlink():
+            modes[path.relative_to(root).as_posix()] = path.stat().st_mode
+    return modes
+
+
+def _apply_modes(root: Path, modes: dict[str, int]) -> None:
+    for rel, mode in modes.items():
+        path = root if rel == "." else root / rel
+        if path.exists() and not path.is_symlink():
+            os.chmod(path, mode)
 
 
 def _stash_skipped(dest: Path, stash: Path) -> None:
@@ -1223,7 +1245,20 @@ def _process_text(value: str | bytes | None) -> str:
     return value.strip()
 
 
-def _export_ref(local_dir: Path, ref: str, dest: Path) -> None:
+def _swap_source_dest(dest: Path, new_tree: Path, backup: Path) -> None:
+    moved = False
+    if dest.exists() or dest.is_symlink():
+        dest.rename(backup)
+        moved = True
+    try:
+        new_tree.rename(dest)
+    except BaseException:
+        if moved and not dest.exists() and backup.exists():
+            backup.rename(dest)
+        raise
+
+
+def _export_ref(local_dir: Path, ref: str, dest: Path, project: Path) -> None:
     if not (local_dir / ".git").exists():
         raise RemoteError(
             f"git リポジトリではありません: {local_dir}。"
@@ -1239,15 +1274,19 @@ def _export_ref(local_dir: Path, ref: str, dest: Path) -> None:
     )
     if archive.returncode != 0:
         raise RemoteError(f"git archive {ref} に失敗しました: {_process_text(archive.stderr)}")
-    with tempfile.TemporaryDirectory() as stash_name:
-        stash = Path(stash_name)
-        _stash_skipped(dest, stash)
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.mkdir(parents=True)
+    modes = _collect_modes(dest)
+    staging = Path(
+        tempfile.mkdtemp(prefix=".isuctl-deploy-", dir=str(project.parent))
+    )
+    os.chmod(staging, 0o700)
+    new_tree = staging / "new"
+    backup = staging / "old"
+    keep_staging = False
+    try:
+        new_tree.mkdir()
         payload = archive.stdout if isinstance(archive.stdout, bytes) else b""
         extracted = _local_run(
-            ["tar", "-x", "-C", str(dest)],
+            ["tar", "-x", "-C", str(new_tree)],
             input=payload,
             capture_output=True,
         )
@@ -1255,7 +1294,43 @@ def _export_ref(local_dir: Path, ref: str, dest: Path) -> None:
             raise RemoteError(
                 "build context への展開に失敗しました: " + _process_text(extracted.stderr)
             )
-        _restore_skipped(stash, dest)
+        _restore_skipped_from(dest, new_tree)
+        _apply_modes(new_tree, modes)
+        try:
+            _swap_source_dest(dest, new_tree, backup)
+        except BaseException:
+            if not dest.exists() and backup.exists():
+                try:
+                    backup.rename(dest)
+                except OSError:
+                    keep_staging = True
+                    print(
+                        f"ロールバックに失敗したのでバックアップを残しました: {backup}",
+                        file=sys.stderr,
+                    )
+            raise
+    except BaseException:
+        if not dest.exists() and backup.exists():
+            try:
+                backup.rename(dest)
+            except OSError:
+                keep_staging = True
+                print(
+                    f"ロールバックに失敗したのでバックアップを残しました: {backup}",
+                    file=sys.stderr,
+                )
+        raise
+    finally:
+        if not keep_staging:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _restore_skipped_from(original: Path, new_tree: Path) -> None:
+    stash = new_tree.parent / "skipped"
+    stash.mkdir()
+    os.chmod(stash, 0o700)
+    _stash_skipped(original, stash)
+    _restore_skipped(stash, new_tree)
 
 
 def _project_or_raise(compose: ComposeConfig, config_path: Path) -> Path:
@@ -1282,7 +1357,7 @@ def deploy_compose(config_path: Path, *, branch: str, limit: str | None = None) 
         dest = _source_dest(project, compose.source_dest)
         local_dir = (Path.cwd() / config.project.local_dir).resolve()
         _warn_dirty(local_dir)
-        _export_ref(local_dir, branch, dest)
+        _export_ref(local_dir, branch, dest, project)
         client.run(["build", *build_services])
     if not up_services:
         raise RemoteError("up する service がありません")
