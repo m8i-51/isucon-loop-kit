@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -678,8 +679,6 @@ def test_pack_unknown_host_skips_legacy_flat_analyze(
         )
     assert result.exit_code != 0
     assert "(なし)" not in result.output
-    assert "web1" in result.output
-    assert "db1" in result.output
     assert "web2" in result.output
     assert "Traceback" not in result.output
     assert {path.name for path in analyze_root.iterdir()} == before
@@ -752,3 +751,131 @@ def test_pack_reuses_all_hosts_dir_for_the_same_raw(tmp_path: Path, monkeypatch)
     assert [path.name for path in (tmp_path / "out" / "analyze").iterdir()] == [
         "20260809-120000"
     ]
+
+
+def test_plain_pack_does_not_call_partial_pull_all_hosts(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    raw_dir = tmp_path / "out" / "raw" / "20260809-160000"
+    (raw_dir / "web1").mkdir(parents=True)
+    (raw_dir / "web1" / "access.log").write_text(
+        "uri:/api/foo\trequest_time:1.0\n", encoding="utf-8"
+    )
+    (raw_dir / "pull-status.json").write_text(
+        json.dumps(
+            {
+                "complete": False,
+                "expected": ["web1", "web2"],
+                "pulled": ["web1"],
+                "unreachable": ["web2"],
+                "no_logs": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg = _write_config(tmp_path, work)
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        content = run_pack(cfg, None).read_text(encoding="utf-8")
+    assert "対象ホスト: すべて" not in content
+    assert "対象ホスト: 一部" in content
+    assert "`web2`" in content
+
+
+def _write_raw_host(raw_dir: Path, host: str, uri: str, count_marker: str) -> None:
+    host_dir = raw_dir / host
+    host_dir.mkdir(parents=True, exist_ok=True)
+    (host_dir / "access.log").write_text(
+        f"uri:{uri}\trequest_time:1.0\tmarker:{count_marker}\n",
+        encoding="utf-8",
+    )
+
+
+def _write_pull_status(raw_dir: Path, *, complete: bool, unreachable: list[str]) -> None:
+    (raw_dir / "pull-status.json").write_text(
+        json.dumps(
+            {
+                "complete": complete,
+                "expected": ["web1", "web2"],
+                "pulled": ["web1"] if unreachable else ["web1", "web2"],
+                "unreachable": unreachable,
+                "no_logs": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_plain_pack_follows_newest_raw_across_partial_and_healthy_pulls(
+    tmp_path: Path, monkeypatch
+):
+    from isuctl.analyze import run_analyze
+
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    cfg = _write_config(tmp_path, work)
+
+    raw1 = tmp_path / "out" / "raw" / "20260809-100000"
+    _write_raw_host(raw1, "web1", "/old-web1", "old")
+    _write_raw_host(raw1, "web2", "/old-web2", "old")
+    _write_pull_status(raw1, complete=True, unreachable=[])
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        run_analyze(raw1)
+        complete_pack = run_pack(cfg, None).read_text(encoding="utf-8")
+    assert "対象ホスト: すべて" in complete_pack
+    assert "/old-web1" in complete_pack
+    assert "/old-web2" in complete_pack
+
+    raw2 = tmp_path / "out" / "raw" / "20260809-110000"
+    _write_raw_host(raw2, "web1", "/partial-web1", "partial")
+    _write_pull_status(raw2, complete=False, unreachable=["web2"])
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        partial_analyze = run_analyze(raw2)
+        summary = (partial_analyze / "summary.md").read_text(encoding="utf-8")
+        assert "対象ホスト: 一部" in summary
+        partial_pack = run_pack(cfg, None).read_text(encoding="utf-8")
+    assert "対象ホスト: すべて" not in partial_pack
+    assert "対象ホスト: 一部" in partial_pack
+    assert "`web2`" in partial_pack
+    assert "/partial-web1" in partial_pack
+    assert "/old-web1" not in partial_pack
+    assert "/old-web2" not in partial_pack
+
+    # Drop the partial analyze so plain pack must rebuild from the newest raw.
+    for path in (tmp_path / "out" / "analyze").iterdir():
+        summary_path = path / "summary.md"
+        if summary_path.is_file() and "一部" in summary_path.read_text(encoding="utf-8"):
+            shutil.rmtree(path)
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        rebuilt = run_pack(cfg, None).read_text(encoding="utf-8")
+    assert "対象ホスト: 一部" in rebuilt
+    assert "/partial-web1" in rebuilt
+    assert "/old-web2" not in rebuilt
+
+    healthy = run_pack(cfg, None, host="web1").read_text(encoding="utf-8")
+    assert "対象ホスト: `web1`" in healthy
+    assert "一部" in healthy
+    assert "`web2`" in healthy
+    with pytest.raises(ValueError, match="web2.*接続できませんでした"):
+        run_pack(cfg, None, host="web2")
+
+    raw3 = tmp_path / "out" / "raw" / "20260809-120000"
+    _write_raw_host(raw3, "web1", "/new-web1", "new")
+    _write_raw_host(raw3, "web2", "/new-web2", "new")
+    _write_pull_status(raw3, complete=True, unreachable=[])
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        fresh_pack = run_pack(cfg, None).read_text(encoding="utf-8")
+    assert "対象ホスト: すべて" in fresh_pack
+    assert "/new-web1" in fresh_pack
+    assert "/new-web2" in fresh_pack
+    assert "/partial-web1" not in fresh_pack
+    assert "/old-web1" not in fresh_pack
+    host_pack = run_pack(cfg, None, host="web2").read_text(encoding="utf-8")
+    assert "対象ホスト: `web2`" in host_pack
+    assert "一部" not in host_pack
+    assert "/new-web2" in host_pack

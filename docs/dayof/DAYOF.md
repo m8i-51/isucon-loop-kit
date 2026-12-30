@@ -127,10 +127,10 @@ ssh -i ~/.ssh/moriko_pri -t isucon@$H1 'bash --noprofile --norc'
 isuctl discover        # roles / remote_app_dir を埋める → isucon.toml を目視確認
 isuctl sync-down       # ./work にコード取得（git init + 初回コミットまで自動）
 isuctl snapshot        # リモートに復元ポイント
-isuctl bootstrap       # nginx LTSV / MySQL slow(0.2s) / alp / pt-query-digest
+isuctl bootstrap       # 全ホスト。nginx/Apache LTSV、MySQL/PostgreSQL slow、必要な alp / pt-query-digest
 ```
 - 確認: `ssh isucon 'sudo nginx -t; ls -la /var/log/nginx/access.ltsv.log /var/log/mysql/mysql-slow.log'`
-- 言語切替するならここで（マニュアルの方法で）。再起動する unit は ansible `group_vars` の `unit_name`（既定 `isucon-app.service`）。`isuctl deploy` は playbook に任せる。
+- 言語切替するならここで（マニュアルの方法で）。再起動する unit は ansible `inventory/group_vars` の `unit_name`（既定 `isucon-app.service`）。`isuctl deploy` は playbook に任せる。
 - DB が MySQL じゃない（Postgres 等）なら slow は効かない → AI に pg_stat_statements 等を相談
 
 ### 10:27 計測ベンチ

@@ -89,7 +89,7 @@ def test_run_pull_raises_when_no_logs_found(tmp_path: Path, monkeypatch, capsys)
 
     def fake_ssh(ssh, host, cmd, check=True):
         class R:
-            returncode = 1
+            returncode = 0 if cmd.strip() == "true" else 1
             stdout = ""
             stderr = ""
 
@@ -107,6 +107,7 @@ def test_run_pull_raises_when_no_logs_found(tmp_path: Path, monkeypatch, capsys)
     rsync_mock.assert_not_called()
     captured = capsys.readouterr()
     assert "警告: リモートにログが見つかりません" in captured.err
+    assert not (tmp_path / "out" / "raw" / "20260809-120000").exists()
 
 
 def test_cli_pull_command(tmp_path: Path, monkeypatch):
@@ -230,6 +231,9 @@ def _pull_selected(tmp_path: Path, monkeypatch, present: set[str], glob_hits: di
             stdout = ""
             stderr = ""
 
+        if cmd.strip() == "true":
+            R.returncode = 0
+            return R()
         if "for f in " in cmd:
             for pattern, path in glob_hits.items():
                 if f"for f in {pattern}" in cmd:
@@ -322,6 +326,8 @@ def test_run_pull_keeps_each_web_host_access_log(tmp_path: Path, monkeypatch):
 
     def fake_ssh(ssh, host, cmd, check=True):
         rc = 1
+        if cmd.strip() == "true":
+            rc = 0
         if "test -e" in cmd and "access.ltsv.log" in cmd:
             rc = 0
 
@@ -361,6 +367,8 @@ def test_run_pull_keeps_each_db_host_slow_log(tmp_path: Path, monkeypatch):
 
     def fake_ssh(ssh, host, cmd, check=True):
         rc = 1
+        if cmd.strip() == "true":
+            rc = 0
         slow_path = shlex.quote("/var/log/mysql/mysql-slow.log")
         if "for f in " in cmd or ("test -e" in cmd and cmd.endswith(slow_path)):
             rc = 0
@@ -392,3 +400,127 @@ def test_run_pull_keeps_each_db_host_slow_log(tmp_path: Path, monkeypatch):
     assert not (raw_dir / "mysql-slow.log").exists()
     assert not (raw_dir / "db1" / "slow.log").exists()
     assert not (raw_dir / "db2" / "slow.log").exists()
+
+
+def test_run_pull_unreachable_host_is_not_silent(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cfg_path = _write_config(
+        tmp_path,
+        hosts=[
+            Host(name="web1", host="10.0.0.1", role=["web"]),
+            Host(name="web2", host="10.0.0.2", role=["web"]),
+        ],
+    )
+
+    def fake_ssh(ssh, host, cmd, check=True):
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        if host.name == "web2":
+            R.returncode = 255
+            R.stderr = "ssh: connect to host 10.0.0.2 port 22: Connection refused"
+            return R()
+        if "test -e" in cmd and "access.ltsv.log" in cmd:
+            R.returncode = 0
+            return R()
+        if "test -e" in cmd:
+            R.returncode = 1
+        return R()
+
+    def fake_rsync(ssh, host, remote_file, local_file):
+        local_file.parent.mkdir(parents=True, exist_ok=True)
+        local_file.write_text(f"{host.name}\n", encoding="utf-8")
+
+    with (
+        patch("isuctl.pull.run_ssh", side_effect=fake_ssh),
+        patch("isuctl.pull.rsync_file_from_remote", side_effect=fake_rsync),
+        patch("isuctl.pull.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-160000"
+        with pytest.raises(ValueError, match="web2"):
+            run_pull(cfg_path)
+
+    captured = capsys.readouterr()
+    assert "web2" in captured.err
+    assert "接続できません" in captured.err
+    raw_dir = tmp_path / "out" / "raw" / "20260809-160000"
+    assert (raw_dir / "web1" / "access.log").read_text(encoding="utf-8") == "web1\n"
+    assert not (raw_dir / "web2").exists()
+    status = (raw_dir / "pull-status.json").read_text(encoding="utf-8")
+    assert '"complete": false' in status
+    assert "web2" in status
+
+
+def test_run_pull_warns_when_reachable_host_has_no_logs(
+    tmp_path: Path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    cfg_path = _write_config(
+        tmp_path,
+        hosts=[
+            Host(name="web1", host="10.0.0.1", role=["web"]),
+            Host(name="web2", host="10.0.0.2", role=["web"]),
+        ],
+    )
+
+    def fake_ssh(ssh, host, cmd, check=True):
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        if cmd.strip() == "true":
+            return R()
+        if host.name == "web1" and "test -e" in cmd and "access.ltsv.log" in cmd:
+            return R()
+        R.returncode = 1
+        return R()
+
+    def fake_rsync(ssh, host, remote_file, local_file):
+        local_file.parent.mkdir(parents=True, exist_ok=True)
+        local_file.write_text("web1\n", encoding="utf-8")
+
+    with (
+        patch("isuctl.pull.run_ssh", side_effect=fake_ssh),
+        patch("isuctl.pull.rsync_file_from_remote", side_effect=fake_rsync),
+        patch("isuctl.pull.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-160100"
+        raw_dir = run_pull(cfg_path)
+
+    captured = capsys.readouterr()
+    assert "警告: web2 にログがありません" in captured.err
+    assert (raw_dir / "web1" / "access.log").exists()
+    assert not (raw_dir / "web2").exists()
+
+
+def test_run_pull_unreachable_and_empty_does_not_leave_raw_dir(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    cfg_path = _write_config(
+        tmp_path,
+        hosts=[Host(name="web1", host="10.0.0.1", role=["web"])],
+    )
+
+    def fake_ssh(ssh, host, cmd, check=True):
+        class R:
+            returncode = 255
+            stdout = ""
+            stderr = "ssh: connect to host 10.0.0.1 port 22: Connection timed out"
+
+        return R()
+
+    with (
+        patch("isuctl.pull.run_ssh", side_effect=fake_ssh),
+        patch("isuctl.pull.rsync_file_from_remote") as rsync_mock,
+        patch("isuctl.pull.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-160200"
+        with pytest.raises(ValueError, match="web1"):
+            run_pull(cfg_path)
+
+    rsync_mock.assert_not_called()
+    assert not (tmp_path / "out" / "raw" / "20260809-160200").exists()

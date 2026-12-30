@@ -6,7 +6,12 @@ from pathlib import Path
 
 from isuctl.bench_result import latest_bench_result
 from isuctl.config import load_config
-from isuctl.log_sources import format_unknown_host, iter_host_logs
+from isuctl.log_sources import (
+    format_unknown_host,
+    iter_host_logs,
+    pull_is_complete,
+    unreachable_hosts,
+)
 from isuctl.paths import out_dir, raw_marker
 
 TOP_N = 10
@@ -363,6 +368,23 @@ def _limited_host_from_summary(text: str) -> str | None:
     return None
 
 
+def _analyze_complete(source_dir: Path) -> bool:
+    scope_path = source_dir / "scope.json"
+    if scope_path.is_file():
+        data = _read_object(scope_path)
+        if data.get("complete") is False:
+            return False
+        raw = data.get("raw")
+        if isinstance(raw, str) and raw:
+            raw_dir = out_dir() / raw
+            if raw_dir.is_dir() and not pull_is_complete(raw_dir):
+                return False
+    summary = source_dir / "summary.md"
+    return not (
+        summary.is_file() and "対象ホスト: 一部" in summary.read_text(encoding="utf-8")
+    )
+
+
 def _limited_host(source_dir: Path) -> str | None:
     """The ``--host`` this directory was built for, or None for all hosts."""
     scope_path = source_dir / "scope.json"
@@ -389,7 +411,7 @@ def _dir_covers_request(path: Path, host: str | None) -> bool:
     """
     limited = _limited_host(path)
     if host is None:
-        return limited is None
+        return limited is None and _analyze_complete(path)
     if limited is not None:
         return limited == host
     return host in _known_hosts(path)
@@ -413,7 +435,12 @@ def _hosts_in_raw(raw_dir: Path | None) -> list[str]:
 
 
 def _all_hosts_for_raw(raw_dir: Path) -> Path | None:
-    """Newest all-hosts analyze already built from this raw directory."""
+    """Newest all-hosts analyze already built from this raw directory.
+
+    A partial pull still produces an all-hosts analyze of the hosts that
+    answered. That directory is reusable for the same raw; it is not reused
+    for a later raw.
+    """
     marker = raw_marker(raw_dir)
     for path in _analyze_dirs_newest_first():
         if _limited_host(path) is not None:
@@ -473,14 +500,51 @@ def _names_for_unknown_host(dirs: list[Path], extra: Path | None) -> list[str]:
     return names
 
 
+def _unreachable_host_message(host: str) -> str:
+    return f"ホスト {host} は最新の pull で接続できませんでした"
+
+
+def _choose_analyze_for_latest_raw(
+    raw: Path, host: str | None
+) -> tuple[Path, str | None]:
+    """Use or rebuild the all-hosts analyze of the newest raw directory."""
+    if host is not None and host in unreachable_hosts(raw):
+        raise ValueError(_unreachable_host_message(host))
+
+    existing = _all_hosts_for_raw(raw)
+    if existing is not None and (host is None or host in _known_hosts(existing)):
+        return existing, None
+
+    if host is not None and host not in _hosts_in_raw(raw):
+        raise ValueError(
+            format_unknown_host(host, _hosts_in_raw(raw), kind="集計")
+        )
+
+    fresh = _reaggregate_all_hosts()
+    if fresh is not None and (host is None or host in _known_hosts(fresh)):
+        return fresh, None
+    if host is not None:
+        raise ValueError(
+            format_unknown_host(host, _hosts_in_raw(raw), kind="集計")
+        )
+    raise ValueError(
+        "analyze ディレクトリがありません。先に analyze するか --analyze-dir を指定してください"
+    )
+
+
 def _choose_default_analyze_dir(host: str | None) -> tuple[Path, str | None]:
     """Pick an analyze directory and a limited-host label.
 
-    The label is set only when a plain pack has to use a host-limited
-    directory. Prefer the newest all-hosts directory. An unknown ``--host``
-    is rejected before anything is written. Re-aggregate the latest raw
-    logs only when that raw has no all-hosts analyze yet.
+    When a raw directory exists, plain pack always reflects the newest one.
+    An analyze is reused only when it covers every host of that same raw.
+    Older complete analyzes are not substituted for a newer pull. Explicit
+    ``--analyze-dir`` skips this chooser. With no raw directory, fall back
+    to saved analyze directories.
     """
+    raw = _latest_raw_dir()
+    if raw is not None:
+        return _choose_analyze_for_latest_raw(raw, host)
+
     dirs = _analyze_dirs_newest_first()
     for path in dirs:
         if _dir_covers_request(path, host):
@@ -489,33 +553,10 @@ def _choose_default_analyze_dir(host: str | None) -> tuple[Path, str | None]:
     known = _names_for_unknown_host(dirs, None)
     if host is not None and host not in known:
         raise ValueError(format_unknown_host(host, known, kind="集計"))
-
-    raw = _latest_raw_dir()
-    existing = _all_hosts_for_raw(raw) if raw is not None else None
-    if existing is not None:
-        if host is None or _dir_covers_request(existing, host):
-            return existing, None
-        raise ValueError(
-            format_unknown_host(
-                host, _names_for_unknown_host(dirs, existing), kind="集計"
-            )
-        )
-    # Re-aggregate only when the latest raw can still produce this result.
-    # An unknown host has already returned. The same raw is not analyzed twice.
-    if host is not None and host not in _hosts_in_raw(raw):
-        raise ValueError(format_unknown_host(host, known, kind="集計"))
-
-    fresh = _reaggregate_all_hosts()
-    if fresh is not None and (host is None or _dir_covers_request(fresh, host)):
-        return fresh, None
     if host is None and dirs:
         return dirs[0], _limited_host(dirs[0])
     if host is not None:
-        raise ValueError(
-            format_unknown_host(
-                host, _names_for_unknown_host(dirs, fresh), kind="集計"
-            )
-        )
+        raise ValueError(format_unknown_host(host, known, kind="集計"))
     raise ValueError(
         "analyze ディレクトリがありません。先に analyze するか --analyze-dir を指定してください"
     )
@@ -526,16 +567,34 @@ def _scope_line(
     known_hosts: list[str],
     *,
     limited_host: str | None,
+    complete: bool = True,
+    missing: list[str] | None = None,
 ) -> str:
     if host:
-        return f"対象ホスト: `{host}`"
+        line = f"対象ホスト: `{host}`"
+        if not complete:
+            missed = (
+                ", ".join(f"`{name}`" for name in missing)
+                if missing
+                else "(不明)"
+            )
+            return f"{line}（最新の pull は一部。未接続: {missed}）"
+        return line
     if limited_host:
         return (
             f"対象ホスト: `{limited_host}` のみ"
             "（このディレクトリは 1 台だけの解析です）"
         )
+    listed = ", ".join(f"`{name}`" for name in known_hosts) if known_hosts else ""
+    if not complete:
+        got = listed or "(なし)"
+        missed = (
+            ", ".join(f"`{name}`" for name in missing)
+            if missing
+            else "(不明)"
+        )
+        return f"対象ホスト: 一部（取得: {got}。未接続: {missed}）"
     if known_hosts:
-        listed = ", ".join(f"`{name}`" for name in known_hosts)
         return f"対象ホスト: すべて（{listed}）"
     return "対象ホスト: すべて"
 
@@ -593,6 +652,8 @@ def _build_pack_md(
     host: str | None,
     known_hosts: list[str],
     limited_host: str | None,
+    complete: bool = True,
+    missing: list[str] | None = None,
 ) -> str:
     sql_lines = _extract_sql_lines(slow_txt)
     table_names = _extract_table_names(sql_lines)
@@ -606,7 +667,13 @@ def _build_pack_md(
         "",
         _format_bench_section(),
         "",
-        _scope_line(host, known_hosts, limited_host=limited_host),
+        _scope_line(
+            host,
+            known_hosts,
+            limited_host=limited_host,
+            complete=complete,
+            missing=missing,
+        ),
         "",
         "## 遅いエンドポイント",
         "",
@@ -663,6 +730,15 @@ def run_pack(
     if not local_dir.is_absolute():
         local_dir = (Path.cwd() / local_dir).resolve()
 
+    complete = _analyze_complete(source_dir)
+    missing: list[str] = []
+    raw_marker_value = _read_object(source_dir / "scope.json").get("raw")
+    if isinstance(raw_marker_value, str) and raw_marker_value:
+        raw_dir = out_dir() / raw_marker_value
+        if raw_dir.is_dir():
+            missing = unreachable_hosts(raw_dir)
+            if not pull_is_complete(raw_dir):
+                complete = False
     pack_content = _build_pack_md(
         alp_data,
         slow_txt,
@@ -670,6 +746,8 @@ def run_pack(
         host=host,
         known_hosts=known_hosts,
         limited_host=limited_host,
+        complete=complete,
+        missing=missing,
     )
     pack_path = out_dir() / "pack.md"
     pack_path.parent.mkdir(parents=True, exist_ok=True)

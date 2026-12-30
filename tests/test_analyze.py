@@ -701,3 +701,43 @@ def test_cli_analyze_unknown_host_exits_nonzero(tmp_path: Path, monkeypatch):
     assert "web1" in result.output
     assert "db1" in result.output
     assert "Traceback" not in result.output
+
+
+def test_run_analyze_partial_pull_is_not_labeled_all_hosts(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    raw_dir = tmp_path / "out" / "raw" / "20260809-160000"
+    (raw_dir / "web1").mkdir(parents=True)
+    (raw_dir / "web1" / "access.log").write_text(
+        "uri:/api/foo\trequest_time:1.0\n", encoding="utf-8"
+    )
+    (raw_dir / "pull-status.json").write_text(
+        json.dumps(
+            {
+                "complete": False,
+                "expected": ["web1", "web2"],
+                "pulled": ["web1"],
+                "unreachable": ["web2"],
+                "no_logs": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with (
+        patch("isuctl.analyze.shutil.which", return_value=None),
+        patch("isuctl.analyze.datetime") as dt,
+    ):
+        dt.now.return_value.strftime.return_value = "20260809-160100"
+        out_dir = run_analyze(raw_dir)
+
+    summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "対象ホスト: すべて" not in summary
+    assert "対象ホスト: 一部" in summary
+    assert "`web1`" in summary
+    assert "`web2`" in summary
+    scope = json.loads((out_dir / "scope.json").read_text(encoding="utf-8"))
+    assert scope["complete"] is False
+    assert scope["host"] is None
