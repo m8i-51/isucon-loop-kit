@@ -46,6 +46,8 @@ class ComposeConfig(BaseModel):
     ``project_dir`` is relative to the config file unless it is absolute.
     ``source_dest`` is the build-context subdirectory that ``deploy`` replaces
     with ``git archive`` of ``--branch`` (the Dockerfile stays put).
+    ``sync-down`` also reads it when the container ``remote_app_dir`` has no
+    language source.
     """
 
     project_dir: str

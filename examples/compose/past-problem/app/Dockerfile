@@ -1,7 +1,8 @@
-# Go images bake the binary at build time.
+# Go images bake the binary at build time. The runtime stage keeps the
+# binary only; editable source stays on the host under source_dest.
+# `isuctl sync-down` copies that host tree when the container has no source.
 # `isuctl deploy` replaces ./src with `git archive` of --branch, then
-# `docker compose build` + `up -d --wait`. Editing a file in the running
-# container does not change the process until that rebuild.
+# `docker compose build` + `up -d --wait`.
 FROM golang:1.23-bookworm AS build
 WORKDIR /src
 COPY src/ ./
@@ -12,8 +13,7 @@ RUN if [ -f go.mod ]; then \
     fi
 
 FROM debian:bookworm-slim
-COPY --from=build /out/app /usr/local/bin/app
-COPY --from=build /src /home/isucon/webapp
-WORKDIR /home/isucon/webapp
+COPY --from=build /out/app /app/app
+WORKDIR /app
 EXPOSE 8080
-CMD ["/usr/local/bin/app"]
+CMD ["/app/app"]

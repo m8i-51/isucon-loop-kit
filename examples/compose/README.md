@@ -22,7 +22,11 @@ isuctl bench-note
 isuctl rollback --config examples/compose/isucon.example.toml --ref HEAD~1
 ```
 
-`past-problem/` は骨格です。過去問の compose に差し替えるときは、`service` 名とログのパス、`source_dest`（Dockerfile の `COPY` 元）をその問題に合わせます。Go のバイナリはイメージのビルド時に焼かれるので、コンテナの中のソースを直してもプロセスは変わりません。コンテナにソースが無いときは `sync-down` では取れません。アプリの checkout を `local_dir` に置いてから `deploy` してください。`deploy` が ref を build context に置いて `docker compose build` と `up -d --wait` します。未コミットの変更はイメージに入りません。
+`past-problem/` は骨格です。過去問の compose に差し替えるときは、`service` 名とログのパス、`source_dest`（Dockerfile の `COPY` 元）をその問題に合わせます。Go のバイナリはイメージのビルド時に焼かれるので、コンテナの中のソースを直してもプロセスは変わりません。
+
+`sync-down` は自動で取得元を選びます。コンテナの `remote_app_dir` に、`source_dest` と同じ系統の実装ソースや `go.mod` / `package.json` などのビルドファイルがあれば、今まで通りコンテナから取ります。SQL、シェル、静的ファイルだけのときはソースと見なしません。マルチステージで実行イメージがバイナリや補助ファイルだけのときは、`project_dir` の `source_dest` を読みます。取得元は日本語で出します。どちらにもソースが無いときは終了コード 1 で止まり、作業ツリーを ready にせず、バイナリだけのコミットも残しません。`source_dest` は `deploy` と同じく `project_dir` 内の相対パスです。ディレクトリのシンボリックリンクは、`project_dir` の内側でもスキップしてその旨を出します。外を指すリンクはコピーしません。`.env` や `*.pem` は初回コミットに入れません。`source_dest` から取った作業ツリーは、除外ファイル以外 `source_dest` と一致します。コンテナの `sql/` は重ねません。コンテナから取ったときだけ、従来通り `sql/` と `schema.sql` を足します。`deploy` は `sync-down` と同じ除外規則で、それらのファイルと `vendor` / `tmp` / `*.log` を `source_dest` に残します。展開や入れ替えに失敗したときは `source_dest` を元のまま残します。読めないディレクトリやファイルがあるときも、入れ替えの前にパスを出して止まります。一時ディレクトリを消せないときは、残ったパスを出します。掃除の chmod はシンボリックリンクを辿らず、プロジェクトの外は変えません。除外ディレクトリの中の読めないファイルも、同じ日本語エラーで止まります。作業ツリーにソースが無い `deploy` は `source_dest` を触る前に止まります。
+
+`local_dir` にすでにファイルがあるときの再実行は中止します。未コミットの変更もコミット履歴も残します。やり直すときは `local_dir` を退避してください。`deploy` が ref を build context に置いて `docker compose build` と `up -d --wait` します。未コミットの変更はイメージに入りません。
 
 `compose.file` を設定すると、そのファイルだけが使われ、同じディレクトリの `compose.override.yaml` は読み込まれません。override も使いたいときは `file` を空のままにしてください。
 
@@ -47,7 +51,7 @@ docker compose --profile bench run --rm --no-deps bench ./bench -target http://w
 | isuctl | docker compose |
 | --- | --- |
 | discover | 各 service で `exec`（アプリディレクトリ、nginx / Apache / MySQL / PostgreSQL） |
-| sync-down | `cp service:<remote_app_dir>/.` → `local_dir` |
+| sync-down | コンテナにソースがあれば `cp service:<remote_app_dir>/.`。バイナリだけなら `project_dir`/`source_dest` を `local_dir` へ。`project_dir` は書き換えない |
 | deploy | `git archive` を `source_dest` へ、`build`、`up -d --wait` |
 | check | `ps --format json`。web は `nginx -t` または `apachectl -t`。HTTP はネットワーク内 |
 | provision | `up -d --build --wait` |
