@@ -14,9 +14,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -1163,14 +1165,31 @@ def _preserve_copy(src: Path, dest: Path) -> None:
         raise RemoteError(f"除外ファイルを読めません: {src}") from exc
 
 
+def _walk_readable(root: Path) -> Iterator[tuple[str, list[str], list[str]]]:
+    def onerror(err: OSError) -> None:
+        path = err.filename or str(root)
+        raise RemoteError(f"読めません: {path}") from err
+
+    yield from os.walk(root, followlinks=False, onerror=onerror)
+
+
 def _collect_modes(root: Path) -> dict[str, int]:
     modes: dict[str, int] = {}
     if not root.exists():
         return modes
-    modes["."] = root.stat().st_mode
-    for path in root.rglob("*"):
-        if path.is_dir() and not path.is_symlink():
-            modes[path.relative_to(root).as_posix()] = path.stat().st_mode
+    try:
+        modes["."] = root.stat().st_mode
+    except PermissionError as exc:
+        raise RemoteError(f"読めません: {root}") from exc
+    for dirpath, dirnames, _filenames in _walk_readable(root):
+        current = Path(dirpath)
+        for name in dirnames:
+            child = current / name
+            if child.is_dir() and not child.is_symlink():
+                try:
+                    modes[child.relative_to(root).as_posix()] = child.stat().st_mode
+                except PermissionError as exc:
+                    raise RemoteError(f"読めません: {child}") from exc
     return modes
 
 
@@ -1184,7 +1203,7 @@ def _apply_modes(root: Path, modes: dict[str, int]) -> None:
 def _stash_skipped(dest: Path, stash: Path) -> None:
     if not dest.exists():
         return
-    for dirpath, dirnames, filenames in os.walk(dest, followlinks=False):
+    for dirpath, dirnames, filenames in _walk_readable(dest):
         current = Path(dirpath)
         for name in list(dirnames):
             child = current / name
@@ -1202,7 +1221,7 @@ def _stash_skipped(dest: Path, stash: Path) -> None:
 def _restore_skipped(stash: Path, dest: Path) -> None:
     if not stash.exists():
         return
-    for dirpath, dirnames, filenames in os.walk(stash, followlinks=False):
+    for dirpath, dirnames, filenames in _walk_readable(stash):
         current = Path(dirpath)
         rel_dir = current.relative_to(stash)
         target_dir = dest / rel_dir
@@ -1224,7 +1243,11 @@ def _archive_has_source(local_dir: Path, ref: str) -> bool:
     if archive.returncode != 0:
         raise RemoteError(f"git archive {ref} に失敗しました: {_process_text(archive.stderr)}")
     payload = archive.stdout if isinstance(archive.stdout, bytes) else b""
-    with tempfile.TemporaryDirectory() as tmp:
+    try:
+        tmp_dir = tempfile.TemporaryDirectory()
+    except PermissionError as exc:
+        raise RemoteError("一時ディレクトリを作れません") from exc
+    with tmp_dir as tmp:
         extracted = _local_run(
             ["tar", "-x", "-C", tmp],
             input=payload,
@@ -1245,17 +1268,62 @@ def _process_text(value: str | bytes | None) -> str:
     return value.strip()
 
 
+def _rename_or_raise(src: Path, dest: Path, message: str) -> None:
+    try:
+        src.rename(dest)
+    except PermissionError as exc:
+        raise RemoteError(message) from exc
+
+
 def _swap_source_dest(dest: Path, new_tree: Path, backup: Path) -> None:
     moved = False
     if dest.exists() or dest.is_symlink():
-        dest.rename(backup)
+        _rename_or_raise(dest, backup, f"source_dest を退避できません: {dest}")
         moved = True
     try:
-        new_tree.rename(dest)
+        _rename_or_raise(new_tree, dest, f"source_dest を入れ替えできません: {dest}")
     except BaseException:
         if moved and not dest.exists() and backup.exists():
             backup.rename(dest)
         raise
+
+
+def _cleanup_staging(staging: Path) -> None:
+    try:
+        shutil.rmtree(staging)
+        return
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(staging, topdown=False):
+        for name in dirnames + filenames:
+            try:
+                os.chmod(Path(dirpath) / name, 0o700)
+            except OSError:
+                pass
+        try:
+            os.chmod(dirpath, 0o700)
+        except OSError:
+            pass
+    try:
+        shutil.rmtree(staging)
+    except OSError:
+        print(f"一時ディレクトリを消せませんでした: {staging}", file=sys.stderr)
+
+
+def _install_interrupt_handlers() -> dict[int, signal.Handlers]:
+    previous: dict[int, signal.Handlers] = {}
+
+    def _raise_interrupt(_signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        previous[signum] = signal.signal(signum, _raise_interrupt)
+    return previous
+
+
+def _restore_interrupt_handlers(previous: dict[int, signal.Handlers]) -> None:
+    for signum, handler in previous.items():
+        signal.signal(signum, handler)
 
 
 def _export_ref(local_dir: Path, ref: str, dest: Path, project: Path) -> None:
@@ -1275,13 +1343,17 @@ def _export_ref(local_dir: Path, ref: str, dest: Path, project: Path) -> None:
     if archive.returncode != 0:
         raise RemoteError(f"git archive {ref} に失敗しました: {_process_text(archive.stderr)}")
     modes = _collect_modes(dest)
-    staging = Path(
-        tempfile.mkdtemp(prefix=".isuctl-deploy-", dir=str(project.parent))
-    )
+    try:
+        staging = Path(
+            tempfile.mkdtemp(prefix=".isuctl-deploy-", dir=str(project.parent))
+        )
+    except PermissionError as exc:
+        raise RemoteError(f"一時ディレクトリを作れません: {project.parent}") from exc
     os.chmod(staging, 0o700)
     new_tree = staging / "new"
     backup = staging / "old"
     keep_staging = False
+    previous_handlers = _install_interrupt_handlers()
     try:
         new_tree.mkdir()
         payload = archive.stdout if isinstance(archive.stdout, bytes) else b""
@@ -1321,8 +1393,9 @@ def _export_ref(local_dir: Path, ref: str, dest: Path, project: Path) -> None:
                 )
         raise
     finally:
+        _restore_interrupt_handlers(previous_handlers)
         if not keep_staging:
-            shutil.rmtree(staging, ignore_errors=True)
+            _cleanup_staging(staging)
 
 
 def _restore_skipped_from(original: Path, new_tree: Path) -> None:

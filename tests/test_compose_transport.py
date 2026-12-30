@@ -1692,3 +1692,110 @@ def test_deploy_unreadable_excluded_file_is_japanese_error(
         assert src.stat().st_mode == before_mode
     finally:
         hidden.chmod(0o600)
+
+
+def test_deploy_unreadable_directory_stops_before_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path, src = _prepare_deploy_tree(tmp_path)
+    deep = src / "sub" / "deep"
+    deep.mkdir(parents=True)
+    (deep / "nested.pem").write_text("CERT\n", encoding="utf-8")
+    (deep / "deep.log").write_text("log\n", encoding="utf-8")
+    (deep / "link").symlink_to("nested.pem")
+    deep.chmod(0)
+    _patch_docker(monkeypatch, DockerFake())
+    try:
+        with pytest.raises(DeployBlockedError, match="読めません"):
+            run_deploy(path, branch="HEAD")
+        assert (src / "main.go").is_file()
+        deep.chmod(0o700)
+        assert (deep / "nested.pem").read_text(encoding="utf-8") == "CERT\n"
+        assert (deep / "deep.log").is_file()
+        assert (deep / "link").is_symlink()
+        leftovers = list(tmp_path.glob(".isuctl-deploy-*"))
+        assert leftovers == []
+    finally:
+        if deep.exists():
+            deep.chmod(0o700)
+
+
+def test_deploy_cleanup_failure_prints_leftover_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path, src = _prepare_deploy_tree(tmp_path)
+    real_rmtree = shutil.rmtree
+
+    def fail_staging(target: object, *args: object, **kwargs: object) -> None:
+        if ".isuctl-deploy-" in str(target):
+            raise OSError("cleanup failed")
+        real_rmtree(target, *args, **kwargs)
+
+    monkeypatch.setattr("isuctl.compose_transport.shutil.rmtree", fail_staging)
+    _patch_docker(monkeypatch, DockerFake())
+    run_deploy(path, branch="HEAD")
+    err = capsys.readouterr().err
+    leftovers = list(tmp_path.glob(".isuctl-deploy-*"))
+    assert leftovers
+    assert str(leftovers[0]) in err
+    for leftover in leftovers:
+        real_rmtree(leftover, ignore_errors=True)
+
+
+def test_deploy_rename_permission_error_is_japanese(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path, src = _prepare_deploy_tree(tmp_path)
+    before = _source_snapshot(src)
+
+    def boom(self: Path, target: object) -> Path:
+        raise PermissionError("rename denied")
+
+    monkeypatch.setattr(Path, "rename", boom)
+    _patch_docker(monkeypatch, DockerFake())
+    with pytest.raises(DeployBlockedError, match="退避|入れ替え|できません"):
+        run_deploy(path, branch="HEAD")
+    _assert_source_unchanged(src, before)
+
+
+def test_deploy_temp_dir_permission_error_is_japanese(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path, src = _prepare_deploy_tree(tmp_path)
+    before = _source_snapshot(src)
+
+    def boom(*_args: object, **_kwargs: object) -> str:
+        raise PermissionError("mkdtemp denied")
+
+    monkeypatch.setattr("isuctl.compose_transport.tempfile.mkdtemp", boom)
+    _patch_docker(monkeypatch, DockerFake())
+    with pytest.raises(DeployBlockedError, match="一時ディレクトリ"):
+        run_deploy(path, branch="HEAD")
+    _assert_source_unchanged(src, before)
+
+
+def test_deploy_interrupt_cleans_temp_and_keeps_source_dest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path, src = _prepare_deploy_tree(tmp_path)
+    before = _source_snapshot(src)
+    real_run = __import__("isuctl.compose_transport", fromlist=["_local_run"])._local_run
+    calls = {"tar": 0}
+
+    def interrupt(args: list[str], **kwargs: object):
+        if args and args[0] == "tar":
+            calls["tar"] += 1
+            if calls["tar"] >= 2:
+                raise KeyboardInterrupt
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr("isuctl.compose_transport._local_run", interrupt)
+    _patch_docker(monkeypatch, DockerFake())
+    with pytest.raises(KeyboardInterrupt):
+        run_deploy(path, branch="HEAD")
+    _assert_source_unchanged(src, before)
