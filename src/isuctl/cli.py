@@ -27,10 +27,19 @@ from isuctl.deploy import DeployBlockedError, run_check, run_deploy, run_provisi
 from isuctl.discover import run_discover
 from isuctl.ensure_access import run_ensure_access
 from isuctl.pack import run_pack
+from isuctl.plateau import (
+    DEFAULT_PLATEAU_MINUTES,
+    check_plateau,
+    format_plateau_lines,
+    write_plateau_marker,
+)
 from isuctl.pull import run_pull
+from isuctl.reboot_check import run_reboot_check
 from isuctl.remote import RemoteError
 from isuctl.rollback import run_rollback
 from isuctl.snapshot import run_snapshot
+from isuctl.ssh_bench import run_ssh_bench_record
+from isuctl.stop_check import format_stop_lines, run_stop_check
 from isuctl.sync_down import run_sync_down
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
@@ -297,14 +306,121 @@ def bench(
     config: Path = typer.Option(
         default_config_path(), "--config", "-c", help="isucon.toml のパス"
     ),
+    score: int | None = typer.Option(
+        None, "--score", help="SSH のとき記録するスコア。ベンチは起動しない"
+    ),
+    output_file: Path | None = typer.Option(
+        None,
+        "--output-file",
+        help="SSH のときベンチ出力を読むファイル。- で標準入力",
+    ),
+    build: str | None = typer.Option(
+        None, "--build", help="記録に付けるビルド / commit id。省略時は git HEAD"
+    ),
+    passed: bool | None = typer.Option(
+        None, "--passed/--failed", help="SSH のとき成否。省略時は出力から読む"
+    ),
 ) -> None:
-    """compose ネットワーク内でベンチを実行し、スコアと成否を記録する。
+    """compose ではベンチを実行して記録する。SSH では起動せず結果だけ記録する。
 
-    SSH の競技サーバではベンチを起動しない。記録は pack がどちらの
-    transport でも読む。
+    記録は pack がどちらの transport でも読む。行にはビルド id が付く。
     """
-    _cli_call(run_bench, config)
-    typer.echo("bench 完了")
+    compose_path = _cli_call(_compose_config, config)
+    if compose_path is not None:
+        _cli_call(run_bench, compose_path)
+        typer.echo("bench 完了")
+        return
+    path = _cli_call(
+        run_ssh_bench_record,
+        score=score,
+        output_file=output_file,
+        passed=passed,
+        build=build,
+        config_path=config if config.is_file() else None,
+    )
+    typer.echo(f"記録しました: {path}")
+
+
+@app.command("stop-check")
+def stop_check(
+    remaining: float = typer.Option(
+        ..., "--remaining", help="残り時間（分）"
+    ),
+    run: float = typer.Option(
+        ..., "--run", help="1回のベンチに要する時間（分）"
+    ),
+    build: str | None = typer.Option(
+        None, "--build", help="対象ビルド。省略時は git HEAD"
+    ),
+    last_score: int | None = typer.Option(
+        None, "--last-score", help="最後のスコア。省略時は記録の末尾"
+    ),
+    scores: str | None = typer.Option(
+        None, "--scores", help="カンマ区切りのスコア。省略時は bench-runs.jsonl"
+    ),
+    config: Path = typer.Option(
+        default_config_path(), "--config", "-c", help="isucon.toml のパス"
+    ),
+) -> None:
+    """同じビルドの点の振れと残り時間から、もう一度回すか止めるかを出す。"""
+    parsed_scores = None
+    if scores is not None:
+        try:
+            parsed_scores = [int(part.strip()) for part in scores.split(",") if part.strip()]
+        except ValueError as exc:
+            typer.secho("スコアは整数のカンマ区切りです", fg=typer.colors.RED)
+            raise typer.Exit(1) from exc
+    decision = _cli_call(
+        run_stop_check,
+        remaining_seconds=remaining * 60.0,
+        run_seconds=run * 60.0,
+        build=build,
+        scores=parsed_scores,
+        last_score=last_score,
+        config_path=config if config.is_file() else None,
+    )
+    for line in format_stop_lines(decision):
+        typer.echo(line)
+
+
+@app.command("plateau-check")
+def plateau_check(
+    minutes: float = typer.Option(
+        DEFAULT_PLATEAU_MINUTES,
+        "--minutes",
+        help="ベストがこの分数動かなければ見直しを促す",
+    ),
+) -> None:
+    """ベストが止まっているときだけ、新鮮な目での見直しを促す。毎手の門ではない。"""
+    status = _cli_call(check_plateau, minutes=minutes)
+    write_plateau_marker(status)
+    for line in format_plateau_lines(status):
+        if status.triggered and line.startswith("ベストの点"):
+            typer.secho(line, fg=typer.colors.YELLOW)
+        else:
+            typer.echo(line)
+
+
+@app.command("reboot-check")
+def reboot_check(
+    config: Path = typer.Option(
+        default_config_path(), "--config", "-c", help="isucon.toml のパス"
+    ),
+    confirm: bool = typer.Option(
+        False,
+        "--confirm",
+        help="付けるとホストを再起動する。省略時は手順の印刷だけ",
+    ),
+    wait: float = typer.Option(
+        180, "--wait", help="再起動後に SSH が戻るまで待つ秒数"
+    ),
+) -> None:
+    """終盤の再起動確認。既定は dry-run。--confirm なしでは再起動しない。"""
+    lines = _cli_call(
+        run_reboot_check, config, confirm=confirm, wait_seconds=wait
+    )
+    for line in lines:
+        typer.echo(line)
 
 
 @app.command("bench-note")

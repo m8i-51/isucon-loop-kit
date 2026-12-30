@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 from isuctl.bench_result import record_bench_result
+from isuctl.build_id import resolve_build_id
 from isuctl.config import (
     ComposeConfig,
     Host,
@@ -1542,7 +1543,10 @@ def run_bench(config_path: Path) -> None:
     proc = _docker_run(cmd, capture=False, echo=True)
     # Record before raising so a failed run still shows up in pack.md.
     record_bench_result(
-        proc.stdout or "", returncode=proc.returncode, transport="compose"
+        proc.stdout or "",
+        returncode=proc.returncode,
+        transport="compose",
+        build=resolve_build_id(config_path=config_path),
     )
     if proc.returncode != 0:
         raise RemoteError(f"bench が失敗しました (exit {proc.returncode})")

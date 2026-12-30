@@ -34,7 +34,9 @@ isuctl bench-note <SCORE> --note "<変更内容>"
 isuctl rollback --ref HEAD~1                                        # 下がった時。手元 reset → その SHA を deploy
 
 # --- 終盤 ---
-ssh isucon 'sudo reboot'          # 16:30 再起動試験 → ベンチ → データ残ってるか
+isuctl reboot-check               # 印刷だけ。実行は --confirm。2順序
+isuctl plateau-check
+isuctl stop-check --remaining 20 --run 4
 # 17:15 ログ切る: nginx access_log off / MySQL slow_query_log=0 → 再起動 → ベンチ
 ```
 

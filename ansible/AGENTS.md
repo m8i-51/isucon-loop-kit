@@ -41,7 +41,7 @@ Do not invent alternate deploy paths (no ad-hoc `scp`, no `rsync` of binaries, n
 - Do not modify envcheck / contest monitoring.
 - Do not change external API contracts the bench relies on.
 - Do not abuse the router IP / region / bandwidth controls.
-- Do not reboot hosts unless Koichi says so.
+- Do not reboot hosts unless Koichi says so. The kit command is `isuctl reboot-check --confirm`; without `--confirm` it only prints the checklist.
 - Do not roll back by redeploying an old binary that lost score.
 
 ## Inventory

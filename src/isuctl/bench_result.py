@@ -2,8 +2,8 @@
 
 ``pack`` reads the latest row from either transport. The compose bench
 writes a row after the process exits. The SSH transport does not start a
-bench on a contest host, so it writes nothing; pack then says the score
-is missing.
+bench on a contest host; ``isuctl bench --score`` records the portal
+result. Rows carry a ``build`` id so scores can be grouped per commit.
 """
 
 from __future__ import annotations
@@ -57,16 +57,26 @@ def parse_bench_output(text: str) -> tuple[int | None, bool | None]:
 
 
 def record_bench_result(
-    output: str, *, returncode: int, transport: str
+    output: str,
+    *,
+    returncode: int,
+    transport: str,
+    build: str | None = None,
+    score: int | None = None,
+    passed: bool | None = None,
 ) -> Path:
     """Append one bench run. A non-zero exit or an explicit failure is a fail."""
-    score, explicit = parse_bench_output(output)
-    passed = returncode == 0 and explicit is not False
-    entry = {
+    parsed_score, explicit = parse_bench_output(output)
+    if score is None:
+        score = parsed_score
+    if passed is None:
+        passed = returncode == 0 and explicit is not False
+    entry: dict[str, Any] = {
         "timestamp": datetime.now(UTC).isoformat(),
         "score": score,
         "passed": passed,
         "transport": transport,
+        "build": build or "unknown",
     }
     path = bench_runs_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,19 +85,24 @@ def record_bench_result(
     return path
 
 
-def latest_bench_result() -> dict[str, Any] | None:
-    path = bench_runs_path()
-    if not path.is_file():
-        return None
-    last: dict[str, Any] | None = None
-    for line in path.read_text(encoding="utf-8").splitlines():
+def read_bench_runs(path: Path | None = None) -> list[dict[str, Any]]:
+    target = path or bench_runs_path()
+    if not target.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in target.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         data = json.loads(stripped)
         if isinstance(data, dict):
-            last = data
-    return last
+            rows.append(data)
+    return rows
+
+
+def latest_bench_result() -> dict[str, Any] | None:
+    rows = read_bench_runs()
+    return rows[-1] if rows else None
 
 
 def _iter_json_objects(text: str) -> list[tuple[int, dict[str, Any]]]:

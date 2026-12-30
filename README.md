@@ -74,7 +74,11 @@ isuctl provision                     # 初動だけ。playbooks/init.yml
 # ansible-playbook playbooks/init.yml
 # EC2 上でベンチを実行（isuctl は起動しない）
 isuctl pull && isuctl analyze && isuctl pack
+isuctl bench --score SCORE  # SSH。ベンチは起動せず記録だけ
 isuctl bench-note           # スコア報告（対話。引数でも可）
+isuctl stop-check --remaining 20 --run 4
+isuctl plateau-check
+isuctl reboot-check         # 印刷だけ。実行は --confirm
 isuctl rollback --ref HEAD~1
 ```
 
@@ -82,7 +86,15 @@ isuctl rollback --ref HEAD~1
 
 `pack` は `--analyze-dir` を省略すると、最新の `out/raw` を対象にします。その raw の全ホスト解析があれば再利用し、無ければ一度だけ解析し直します。古い raw の全ホスト解析は使いません。最新の pull が一部だけなら、先頭は「すべて」ではなく「一部」と未接続ホストを書きます。`--host` で、最新の pull で接続できなかったホストを指定すると終了コード 1 で止まり、古い解析には切り替えません。届いたホストを指定したときは、その pull が一部だったことも書きます。`--analyze-dir` を付けたときは、指定した解析を使います。1 台だけの解析ディレクトリを使うとき、先頭は「すべて」とは書かず、そのホストだけだと書きます。同じ秒に `analyze` を重ねても先の結果は残り、2 回目以降のディレクトリ名には `-01` のような接尾辞が付きます。
 
-`isuctl bench`（compose）は出力からスコアと成否を読み、`out/bench-runs.jsonl` に実行時刻と一緒に残します。`pack.md` の先頭に、最新のスコア・成否・その実行時刻を出します。記録が無いとき、またはスコアを読めないときは、省略せずその旨を書きます。SSH の `isuctl bench` はベンチを起動せず、記録も足しません。pack はどちらの transport でも同じ節を読みます。
+`isuctl bench`（compose）は出力からスコアと成否を読み、`out/bench-runs.jsonl` に実行時刻とビルド id と一緒に残します。SSH の `isuctl bench` はベンチを起動しません。ポータル等のあと `--score` か `--output-file` で同じファイルに残します。`pack.md` の先頭に、最新のスコア・成否・その実行時刻を出します。記録が無いとき、またはスコアを読めないときは、省略せずその旨を書きます。pack はどちらの transport でも同じ節を読みます。
+
+同じビルドでも点は振れます。最終スコアは最後の走行です。`isuctl stop-check --remaining <分> --run <分>` が、残りの再走行の期待値を閾値にして「もう一度回す」か「止める」を出します。詳細は [docs/stop-rule.md](docs/stop-rule.md)。
+
+ベストが `--minutes`（既定 30）動かないとき、`isuctl plateau-check` が見直しを促します。毎手の門ではありません。観点は [docs/smell-checklist.md](docs/smell-checklist.md)。
+
+終盤の再起動確認は `isuctl reboot-check` です。既定は手順の印刷だけで、`--confirm` なしではホストを再起動しません。2通りの順序で全台を戻し、手動起動なしの復帰を見ます。ベンチは手元で実行します。
+
+層ごとの入れ替えは [docs/dayof/tech-choice.md](docs/dayof/tech-choice.md) です。他の条件を固定し、1層ずつ、各選択肢をおおよそ3回測ります。キットが特定の Web サーバやデータストアを入れ替えるコードではありません。
 
 既定ユーザーは `isucon`（`bootstrap_user=ubuntu`）。
 
@@ -130,6 +142,9 @@ AMI なしで一通り回す（Cloud Agent / 手元 Docker）:
 | [手元 Compose](examples/compose/README.md) | exec/cp の練習ループ |
 | [AMI チェックリスト](scripts/dogfood-checklist.md) | 実機 E2E・ハマりどころ |
 | [matcher-http.service](assets/isucon14/matcher-http.service) | ISUCON14 CODE=32 回避例 |
+| [停止判定](docs/stop-rule.md) | 最後の走行と点の振れ |
+| [匂いチェック](docs/smell-checklist.md) | ベスト停滞時の見直し |
+| [技術選択](docs/dayof/tech-choice.md) | 層ごとの入れ替え台帳 |
 
 監視用 EC2 を競技 VPC に置かないこと。
 

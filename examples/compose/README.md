@@ -44,7 +44,7 @@ Docker Desktop のポート転送は、macOS の somaxconn（おおよそ 128）
 docker compose --profile bench run --rm --no-deps bench ./bench -target http://web
 ```
 
-過去問のベンチバイナリは `past-problem/bench/` に置き、`bench_command` をその引数に合わせます。`isuctl bench` は出力からスコアと成否を読み、`out/bench-runs.jsonl` に実行時刻と一緒に残します。`pack.md` の先頭に最新の記録を出します。スコアが無いときはその旨を書きます。手元のメモは今まで通り `isuctl bench-note` です。
+過去問のベンチバイナリは `past-problem/bench/` に置き、`bench_command` をその引数に合わせます。`isuctl bench` は出力からスコアと成否を読み、`out/bench-runs.jsonl` に実行時刻とビルド id と一緒に残します。`pack.md` の先頭に最新の記録を出します。スコアが無いときはその旨を書きます。手元のメモは今まで通り `isuctl bench-note` です。
 
 ## コマンドと docker compose
 
@@ -59,7 +59,7 @@ docker compose --profile bench run --rm --no-deps bench ./bench -target http://w
 | bootstrap | nginx / Apache の LTSV を `cp` して reload。MySQL は cnf を `cp` して `restart`。PostgreSQL は `psql` で `ALTER SYSTEM SET log_min_duration_statement` と `pg_reload_conf()`。`pg_stat_statements` は `shared_preload_libraries` に入っているときだけ `CREATE EXTENSION` |
 | snapshot | コンテナ内で tar し、`cp` で `out/snapshots/` へ |
 | pull | ファイルは `cp` で `out/raw/<時刻>/<ホスト名>/`。`slow_log_via = "stderr"` のときは `logs --no-color` |
-| bench | `--profile <bench_profile> run --rm --no-deps <bench_service> <bench_command>`。スコアと成否を `out/bench-runs.jsonl` へ |
+| bench | `--profile <bench_profile> run --rm --no-deps <bench_service> <bench_command>`。スコアと成否とビルド id を `out/bench-runs.jsonl` へ |
 | ensure-access | 何もしない（SSH の鍵配布はしない） |
 | analyze / pack / bench-note | 手元のファイルだけ。pack の省略時は最新の全ホスト解析（無ければ raw を再集計）。`--host <name>` で 1 台。無い名前は終了コード 1 |
 
