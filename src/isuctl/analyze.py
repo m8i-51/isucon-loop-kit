@@ -15,7 +15,9 @@ from isuctl.log_sources import (
     ACCESS_LOG_NAME,
     SLOW_LOG_NAMES,
     iter_host_logs,
+    pull_is_complete,
     select_host_logs,
+    unreachable_hosts,
 )
 from isuctl.pack import normalize_alp_entry
 from isuctl.paths import out_dir, raw_marker
@@ -626,18 +628,30 @@ def run_analyze(
     )
 
     named = [name for name in index if name]
+    complete = pull_is_complete(source_dir)
+    missing = unreachable_hosts(source_dir)
     if host:
         scope = f"対象ホスト: `{host}`"
+    elif not complete:
+        listed = ", ".join(f"`{name}`" for name in named) if named else "(なし)"
+        missed = ", ".join(f"`{name}`" for name in missing) if missing else "(不明)"
+        scope = f"対象ホスト: 一部（取得: {listed}。未接続: {missed}）"
     elif named:
         listed = ", ".join(f"`{name}`" for name in named)
         scope = f"対象ホスト: すべて（{listed}）"
     else:
         scope = None
     # host is null when this directory summed every host. pack uses it to
-    # tell an all-hosts run from ``analyze --host``.
+    # tell an all-hosts run from ``analyze --host``. complete is false when
+    # pull could not reach every configured host.
     (analyze_dir / "scope.json").write_text(
         json.dumps(
-            {"host": host, "hosts": named, "raw": raw_marker(source_dir)},
+            {
+                "host": host,
+                "hosts": named,
+                "raw": raw_marker(source_dir),
+                "complete": complete if host is None else True,
+            },
             ensure_ascii=False,
             indent=2,
         )

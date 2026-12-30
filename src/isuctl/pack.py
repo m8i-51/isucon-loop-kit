@@ -6,7 +6,12 @@ from pathlib import Path
 
 from isuctl.bench_result import latest_bench_result
 from isuctl.config import load_config
-from isuctl.log_sources import format_unknown_host, iter_host_logs
+from isuctl.log_sources import (
+    format_unknown_host,
+    iter_host_logs,
+    pull_is_complete,
+    unreachable_hosts,
+)
 from isuctl.paths import out_dir, raw_marker
 
 TOP_N = 10
@@ -363,6 +368,23 @@ def _limited_host_from_summary(text: str) -> str | None:
     return None
 
 
+def _analyze_complete(source_dir: Path) -> bool:
+    scope_path = source_dir / "scope.json"
+    if scope_path.is_file():
+        data = _read_object(scope_path)
+        if data.get("complete") is False:
+            return False
+        raw = data.get("raw")
+        if isinstance(raw, str) and raw:
+            raw_dir = out_dir() / raw
+            if raw_dir.is_dir() and not pull_is_complete(raw_dir):
+                return False
+    summary = source_dir / "summary.md"
+    return not (
+        summary.is_file() and "対象ホスト: 一部" in summary.read_text(encoding="utf-8")
+    )
+
+
 def _limited_host(source_dir: Path) -> str | None:
     """The ``--host`` this directory was built for, or None for all hosts."""
     scope_path = source_dir / "scope.json"
@@ -389,7 +411,7 @@ def _dir_covers_request(path: Path, host: str | None) -> bool:
     """
     limited = _limited_host(path)
     if host is None:
-        return limited is None
+        return limited is None and _analyze_complete(path)
     if limited is not None:
         return limited == host
     return host in _known_hosts(path)
@@ -416,7 +438,7 @@ def _all_hosts_for_raw(raw_dir: Path) -> Path | None:
     """Newest all-hosts analyze already built from this raw directory."""
     marker = raw_marker(raw_dir)
     for path in _analyze_dirs_newest_first():
-        if _limited_host(path) is not None:
+        if _limited_host(path) is not None or not _analyze_complete(path):
             continue
         if _read_object(path / "scope.json").get("raw") == marker:
             return path
@@ -526,6 +548,8 @@ def _scope_line(
     known_hosts: list[str],
     *,
     limited_host: str | None,
+    complete: bool = True,
+    missing: list[str] | None = None,
 ) -> str:
     if host:
         return f"対象ホスト: `{host}`"
@@ -534,8 +558,16 @@ def _scope_line(
             f"対象ホスト: `{limited_host}` のみ"
             "（このディレクトリは 1 台だけの解析です）"
         )
+    listed = ", ".join(f"`{name}`" for name in known_hosts) if known_hosts else ""
+    if not complete:
+        got = listed or "(なし)"
+        missed = (
+            ", ".join(f"`{name}`" for name in missing)
+            if missing
+            else "(不明)"
+        )
+        return f"対象ホスト: 一部（取得: {got}。未接続: {missed}）"
     if known_hosts:
-        listed = ", ".join(f"`{name}`" for name in known_hosts)
         return f"対象ホスト: すべて（{listed}）"
     return "対象ホスト: すべて"
 
@@ -593,6 +625,8 @@ def _build_pack_md(
     host: str | None,
     known_hosts: list[str],
     limited_host: str | None,
+    complete: bool = True,
+    missing: list[str] | None = None,
 ) -> str:
     sql_lines = _extract_sql_lines(slow_txt)
     table_names = _extract_table_names(sql_lines)
@@ -606,7 +640,13 @@ def _build_pack_md(
         "",
         _format_bench_section(),
         "",
-        _scope_line(host, known_hosts, limited_host=limited_host),
+        _scope_line(
+            host,
+            known_hosts,
+            limited_host=limited_host,
+            complete=complete,
+            missing=missing,
+        ),
         "",
         "## 遅いエンドポイント",
         "",
@@ -663,6 +703,15 @@ def run_pack(
     if not local_dir.is_absolute():
         local_dir = (Path.cwd() / local_dir).resolve()
 
+    complete = True if host else _analyze_complete(source_dir)
+    missing: list[str] = []
+    raw_marker_value = _read_object(source_dir / "scope.json").get("raw")
+    if isinstance(raw_marker_value, str) and raw_marker_value:
+        raw_dir = out_dir() / raw_marker_value
+        if raw_dir.is_dir():
+            missing = unreachable_hosts(raw_dir)
+            if not pull_is_complete(raw_dir) and host is None:
+                complete = False
     pack_content = _build_pack_md(
         alp_data,
         slow_txt,
@@ -670,6 +719,8 @@ def run_pack(
         host=host,
         known_hosts=known_hosts,
         limited_host=limited_host,
+        complete=complete,
+        missing=missing,
     )
     pack_path = out_dir() / "pack.md"
     pack_path.parent.mkdir(parents=True, exist_ok=True)

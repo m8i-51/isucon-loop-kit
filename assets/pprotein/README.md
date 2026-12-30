@@ -19,7 +19,7 @@ pprotein が意味のあるログを読む前に、リモート側のログ形�
 isuctl bootstrap
 ```
 
-nginx の LTSV アクセスログ、MySQL slow query 設定、（ベストエフォートで）alp を配備します。詳細は `src/isuctl/bootstrap.py` を参照。
+設定した全ホストへ、そのホストにある nginx / Apache の LTSV と MySQL / PostgreSQL の slow 設定、（ベストエフォートで）alp を配備します。詳細は `src/isuctl/bootstrap.py` を参照。
 
 ## pprotein の導入（laptop）
 

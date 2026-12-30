@@ -44,6 +44,7 @@
         fi
       args:
         chdir: "{{ repo_dir }}"
+        executable: /bin/bash
       register: build_out
       changed_when: true
 
@@ -64,6 +65,8 @@
         else
           echo "nginx not installed; skip"
         fi
+      args:
+        executable: /bin/bash
       register: nginx_reload
       changed_when: "'skip' not in nginx_reload.stdout"
 

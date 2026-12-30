@@ -23,4 +23,6 @@ ansible-playbook playbooks/check.yml
 
 Day-0 inventory: `./scripts/day0-copy-inventory.sh` then edit IPs.
 
+Contest knobs such as `unit_name` live in `inventory/group_vars/all.yml`, next to the inventory file. Ansible loads group vars from the inventory directory or the playbook directory, not from `ansible/group_vars` when playbooks sit in `playbooks/`.
+
 AI contract: [AGENTS.md](./AGENTS.md) (also summarized in repo-root docs).

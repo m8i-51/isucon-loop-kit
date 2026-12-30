@@ -752,3 +752,35 @@ def test_pack_reuses_all_hosts_dir_for_the_same_raw(tmp_path: Path, monkeypatch)
     assert [path.name for path in (tmp_path / "out" / "analyze").iterdir()] == [
         "20260809-120000"
     ]
+
+
+def test_plain_pack_does_not_call_partial_pull_all_hosts(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    raw_dir = tmp_path / "out" / "raw" / "20260809-160000"
+    (raw_dir / "web1").mkdir(parents=True)
+    (raw_dir / "web1" / "access.log").write_text(
+        "uri:/api/foo\trequest_time:1.0\n", encoding="utf-8"
+    )
+    (raw_dir / "pull-status.json").write_text(
+        json.dumps(
+            {
+                "complete": False,
+                "expected": ["web1", "web2"],
+                "pulled": ["web1"],
+                "unreachable": ["web2"],
+                "no_logs": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg = _write_config(tmp_path, work)
+    with patch("isuctl.analyze.shutil.which", return_value=None):
+        content = run_pack(cfg, None).read_text(encoding="utf-8")
+    assert "対象ホスト: すべて" not in content
+    assert "対象ホスト: 一部" in content
+    assert "`web2`" in content

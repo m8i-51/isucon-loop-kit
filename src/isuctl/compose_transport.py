@@ -464,6 +464,8 @@ def pull_compose(config_path: Path) -> Path:
             _pull_stderr(client, host, raw_dir, pulled, require_marker=True)
 
     if not pulled:
+        if raw_dir.is_dir():
+            shutil.rmtree(raw_dir)
         print(
             "警告: コンテナにログが見つかりません。取得ファイル数は 0 です",
             file=sys.stderr,

@@ -46,7 +46,7 @@ Do not invent alternate deploy paths (no ad-hoc `scp`, no `rsync` of binaries, n
 
 ## Inventory
 
-- Day 0: fill `inventory/hosts.yml` and `host_vars/s{1,2,3}.yml` once.
+- Day 0: fill `inventory/hosts.yml` and `host_vars/s{1,2,3}.yml` once. Shared knobs such as `unit_name` stay in `inventory/group_vars/all.yml`.
 - After that, prompts name hosts as `s1` / `s2` / `s3` or `--limit`, never raw IPs.
 
 ## What belongs where

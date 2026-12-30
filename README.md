@@ -62,7 +62,7 @@ isuctl --help
 isuctl init-config --host HOST --key ~/.ssh/YOUR_KEY
 isuctl ensure-access        # 必要な AMI のみ（ubuntu → isucon）
 isuctl discover && isuctl sync-down
-isuctl snapshot && isuctl bootstrap
+isuctl snapshot && isuctl bootstrap   # 設定した全ホスト。役割ではなく、そのホストにある nginx / Apache / MySQL / PostgreSQL を見る
 
 # 改善ループ（isuctl が ansible-playbook を呼ぶ）
 isuctl deploy --branch main          # 必要なら --limit s1,s2
@@ -78,7 +78,7 @@ isuctl bench-note           # スコア報告（対話。引数でも可）
 isuctl rollback --ref HEAD~1
 ```
 
-`pull` はホストごとに `out/raw/<時刻>/<ホスト名>/` へ書きます。web が複数でも `access.log` は共有せず、db が複数の `mysql-slow.log` / `slow.log` も同じです。`analyze` と `pack` は省略時に全 web の access ログと全 db の slow ログを足し合わせます。1 台だけ見るときは `isuctl analyze --host web1` と `isuctl pack --host web1` です。無いホスト名は、あるホスト名をメッセージに出して終了コード 1 で止まります。そのとき解析ディレクトリは作りません。ホストディレクトリの無い古い `out/raw/<時刻>/access.log` も `analyze` は読めます。
+`pull` はホストごとに `out/raw/<時刻>/<ホスト名>/` へ書きます。web が複数でも `access.log` は共有せず、db が複数の `mysql-slow.log` / `slow.log` も同じです。接続できないホストは名前を出して終了コード 1 で止まります。届いたホストのログは残しますが、その raw を `analyze` / 省略時の `pack` が「すべて」とは書きません。届いたホストにログが無いときは警告して、他ホストのログがあれば成功のままです。ログが1つも取れなかった pull は空の raw ディレクトリを残しません。`analyze` と `pack` は省略時に全 web の access ログと全 db の slow ログを足し合わせます。1 台だけ見るときは `isuctl analyze --host web1` と `isuctl pack --host web1` です。無いホスト名は、あるホスト名をメッセージに出して終了コード 1 で止まります。そのとき解析ディレクトリは作りません。ホストディレクトリの無い古い `out/raw/<時刻>/access.log` も `analyze` は読めます。
 
 `pack` は `--analyze-dir` を省略すると、最新の全ホスト解析を使います。直前が `analyze --host` でも、それより新しい全ホストの解析があればそちらです。全ホストの解析が一つも無いときは、最新の `out/raw` を全ホストで一度だけ解析し直してから pack します。同じ raw の全ホスト解析が既にあるときは作り直しません。1 台だけの解析ディレクトリを使うとき、先頭は「すべて」とは書かず、そのホストだけだと書きます。同じ秒に `analyze` を重ねても先の結果は残り、2 回目以降のディレクトリ名には `-01` のような接尾辞が付きます。
 

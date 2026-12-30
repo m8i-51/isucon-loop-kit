@@ -6,6 +6,7 @@ share one ``access.log``, and two DB hosts do not share one slow log.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -31,6 +32,7 @@ REMOTE_LOG_PATHS: list[tuple[str, str]] = [
 
 ACCESS_LOG_NAME = "access.log"
 SLOW_LOG_NAMES = ("mysql-slow.log", "slow.log")
+PULL_STATUS_NAME = "pull-status.json"
 
 _GLOB_META_RE = re.compile(r"[*?]")
 _GLOB_SAFE_RE = re.compile(r"^[A-Za-z0-9_./*?-]+$")
@@ -154,6 +156,35 @@ def iter_host_logs(raw_dir: Path) -> dict[str, dict[str, Path]]:
     if legacy:
         per_host[""] = legacy
     return per_host
+
+
+def read_pull_status(raw_dir: Path) -> dict[str, object] | None:
+    """Return pull-status.json when present. Missing file means a complete pull."""
+    path = raw_dir / PULL_STATUS_NAME
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def pull_is_complete(raw_dir: Path) -> bool:
+    status = read_pull_status(raw_dir)
+    if status is None:
+        return True
+    return status.get("complete") is not False
+
+
+def unreachable_hosts(raw_dir: Path) -> list[str]:
+    status = read_pull_status(raw_dir)
+    if status is None:
+        return []
+    raw = status.get("unreachable")
+    if not isinstance(raw, list):
+        return []
+    return [name for name in raw if isinstance(name, str) and name]
 
 
 def format_unknown_host(host: str, known: list[str], *, kind: str) -> str:
