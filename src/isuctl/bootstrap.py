@@ -56,12 +56,24 @@ def _ssh_ok(ssh, host: Host, cmd: str) -> tuple[bool, str]:
     return False, detail or f"exit {result.returncode}"
 
 
-def _ensure_remote_dirs(ssh, host: Host) -> None:
-    cmd = (
-        f"mkdir -p {REMOTE_ISUCTL_DIR} && "
-        "(sudo mkdir -p /var/log/nginx /var/log/mysql /var/log/apache2 /var/log/httpd "
-        "|| mkdir -p /var/log/nginx /var/log/mysql || true)"
-    )
+def _log_dirs_for(services: dict[str, bool]) -> list[str]:
+    dirs: list[str] = []
+    if services["nginx"]:
+        dirs.append("/var/log/nginx")
+    if services["apache"]:
+        dirs.append("/var/log/httpd" if services["httpd"] else "/var/log/apache2")
+    if services["mysql"]:
+        dirs.append("/var/log/mysql")
+    return dirs
+
+
+def _ensure_remote_dirs(ssh, host: Host, services: dict[str, bool]) -> None:
+    log_dirs = _log_dirs_for(services)
+    mkdir_logs = ""
+    if log_dirs:
+        joined = " ".join(log_dirs)
+        mkdir_logs = f" && (sudo mkdir -p {joined} || mkdir -p {joined} || true)"
+    cmd = f"mkdir -p {REMOTE_ISUCTL_DIR}{mkdir_logs}"
     ok, detail = _ssh_ok(ssh, host, cmd)
     if not ok:
         raise RemoteError(detail)
@@ -152,14 +164,29 @@ def _deploy_postgres(ssh, host: Host) -> str:
     return f"PostgreSQL log_min_duration_statement={PG_SLOW_THRESHOLD}"
 
 
-def _fix_log_permissions(ssh, host: Host) -> None:
-    cmd = (
-        f"sudo chmod 755 /var/log/nginx /var/log/mysql /var/log/apache2 /var/log/httpd "
-        "2>/dev/null || true; "
-        f"sudo touch {ACCESS_LTSV_LOG} {ACCESS_LOG} {SLOW_LOG} 2>/dev/null || true; "
-        f"sudo chmod 644 {ACCESS_LTSV_LOG} {ACCESS_LOG} {SLOW_LOG} 2>/dev/null || true"
-    )
-    run_ssh(ssh, host, cmd, check=False)
+def _fix_log_permissions(ssh, host: Host, services: dict[str, bool]) -> None:
+    dirs = _log_dirs_for(services)
+    files: list[str] = []
+    if services["nginx"]:
+        files.extend([ACCESS_LTSV_LOG, ACCESS_LOG])
+    if services["apache"]:
+        files.append(
+            "/var/log/httpd/access_log"
+            if services["httpd"]
+            else "/var/log/apache2/access.log"
+        )
+    if services["mysql"]:
+        files.append(SLOW_LOG)
+    if not dirs and not files:
+        return
+    parts: list[str] = []
+    if dirs:
+        parts.append(f"sudo chmod 755 {' '.join(dirs)} 2>/dev/null || true")
+    if files:
+        joined = " ".join(files)
+        parts.append(f"sudo touch {joined} 2>/dev/null || true")
+        parts.append(f"sudo chmod 644 {joined} 2>/dev/null || true")
+    run_ssh(ssh, host, "; ".join(parts), check=False)
 
 
 def _install_alp(ssh, host: Host) -> None:
@@ -228,7 +255,7 @@ def _bootstrap_one(
         raise RemoteError(f"サービス確認に失敗しました: {detail}")
     services = _parse_probe(probe.stdout or "")
     notes: list[str] = []
-    _ensure_remote_dirs(ssh, host)
+    _ensure_remote_dirs(ssh, host, services)
 
     if services["nginx"]:
         _upload_if(ssh, host, "nginx_ltsv.conf", NGINX_REMOTE_SNIPPET)
@@ -252,7 +279,7 @@ def _bootstrap_one(
     else:
         notes.append("DB サーバが見つからないので slow log はスキップしました")
 
-    _fix_log_permissions(ssh, host)
+    _fix_log_permissions(ssh, host, services)
     return notes
 
 

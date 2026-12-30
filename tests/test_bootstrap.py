@@ -134,6 +134,51 @@ def test_run_bootstrap_configures_every_host(tmp_path: Path):
     assert set(seen_hosts) == {"10.0.0.1", "10.0.0.2", "10.0.0.3"}
 
 
+def test_run_bootstrap_touches_only_present_service_logs(tmp_path: Path):
+    cfg_path = _write_config(
+        tmp_path,
+        hosts=[
+            Host(name="web1", host="10.0.0.1", role=["web"]),
+            Host(name="db1", host="10.0.0.3", role=["db"]),
+        ],
+    )
+    cmds: dict[str, list[str]] = {"10.0.0.1": [], "10.0.0.3": []}
+    probes = {
+        "10.0.0.1": _probe_line(nginx=1),
+        "10.0.0.3": _probe_line(mysql=1),
+    }
+
+    def fake_ssh(ssh, host, cmd, check=True):
+        cmds[host.host].append(cmd)
+
+        class R:
+            returncode = 0
+            stdout = probes[host.host] if "command -v nginx" in cmd else ""
+            stderr = ""
+
+        return R()
+
+    with (
+        patch("isuctl.bootstrap.rsync_file_to_remote"),
+        patch("isuctl.bootstrap.run_ssh", side_effect=fake_ssh),
+    ):
+        run_bootstrap(cfg_path)
+
+    web_text = "\n".join(cmds["10.0.0.1"])
+    db_text = "\n".join(cmds["10.0.0.3"])
+    assert "/var/log/nginx" in web_text
+    assert "access.ltsv.log" in web_text
+    assert "/var/log/apache2" not in web_text
+    assert "/var/log/httpd" not in web_text
+    assert "mysql-slow.log" not in web_text
+    assert "/var/log/mysql" in db_text
+    assert "mysql-slow.log" in db_text
+    assert "/var/log/nginx" not in db_text
+    assert "access.ltsv.log" not in db_text
+    assert "/var/log/apache2" not in db_text
+    assert "/var/log/httpd" not in db_text
+
+
 def test_run_bootstrap_names_failed_host(tmp_path: Path, capsys):
     cfg_path = _write_config(
         tmp_path,
