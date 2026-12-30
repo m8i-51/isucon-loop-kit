@@ -54,7 +54,7 @@
 4. 仮説は **1つずつ**。同時に魔改造を重ねない。
 5. 禁止リストはこのファイル + 当年のレギュ追記。
 
-ポータルのベンチが終わる前に、次のベンチを enqueue しない。連続して enqueue すると点を落とす。ベストの点がおよそ30分動いていないときは `docs/smell-checklist.md` を読む。
+ポータルのベンチが終わる前に、次のベンチを enqueue しない。連続して enqueue すると点を落とす。ベストの点がおよそ30分動いていないときは `docs/smell-checklist.md` を読む。促しは `isuctl plateau-check`。最終スコアは最後の走行なので、終盤の止め時は `isuctl stop-check`。同じビルドの点の振れは `docs/stop-rule.md`。層の入れ替えは `docs/dayof/tech-choice.md`。再起動確認は `isuctl reboot-check`（既定は印刷だけ）。
 
 ## 今年の置き場
 

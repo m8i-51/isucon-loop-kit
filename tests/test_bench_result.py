@@ -27,17 +27,22 @@ def test_parse_bench_output_without_a_score():
 def test_record_bench_result_appends_and_keeps_timestamp(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     path = record_bench_result(
-        '{"ok": true, "score": 15}\n', returncode=0, transport="compose"
+        '{"ok": true, "score": 15}\n',
+        returncode=0,
+        transport="compose",
+        build="c0",
     )
-    record_bench_result("FAIL\n", returncode=0, transport="ssh")
+    record_bench_result("FAIL\n", returncode=0, transport="ssh", build="c1")
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert rows[0]["score"] == 15
     assert rows[0]["passed"] is True
     assert rows[0]["transport"] == "compose"
+    assert rows[0]["build"] == "c0"
     assert rows[0]["timestamp"]
     assert rows[1]["score"] is None
     assert rows[1]["passed"] is False
     assert rows[1]["transport"] == "ssh"
+    assert rows[1]["build"] == "c1"
     assert isinstance(rows[0]["timestamp"], str)
     assert isinstance(rows[1]["timestamp"], str)
 

@@ -1208,6 +1208,23 @@ def test_bench_refuses_ssh_config(
     assert not (tmp_path / "out" / "bench-runs.jsonl").exists()
 
 
+def test_compose_bench_still_records_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    fake = DockerFake()
+    fake.bench_output = '{"pass": true, "score": 8}\n'
+    _patch_docker(monkeypatch, fake)
+    run_bench(path)
+    row = json.loads(
+        (tmp_path / "out" / "bench-runs.jsonl").read_text(encoding="utf-8")
+    )
+    assert row["score"] == 8
+    assert row["transport"] == "compose"
+    assert row["build"]
+
+
 def test_cli_deploy_check_bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     path = _write_compose(tmp_path)

@@ -164,7 +164,10 @@ open out/pack.md
 | --- | --- |
 | 12:30 | 昼。ベンチ回してる間に食べる |
 | 15:00 | 複数台構成にするならこの辺までに決める |
-| 16:30 | **再起動試験**: `ssh isucon 'sudo reboot'` → 全台起動後にベンチ。データが残ってるか確認 |
+| 16:30 | **再起動試験**: `isuctl reboot-check` で手順を確認し、実行するときだけ `--confirm`。2順序で全台。手動起動なしで戻り、ベンチが通ること。データが残ってるか確認 |
+| ベスト停滞 | `isuctl plateau-check`。観点は smell-checklist。固定値と適応値も見る |
+| 層の入れ替え | `docs/dayof/tech-choice.md`。1層ずつ、条件固定、およそ3回 |
+| 止め時 | `isuctl stop-check --remaining <分> --run <分>`。最終は最後の走行 |
 | 17:15 | ログ・計測を切る（nginx access_log off、slow_query_log=0、pprof 等の削除）→ 再起動 → ベンチ |
 | 17:40 | 以降は大きい変更しない。最終スコアを確認 |
 | 18:00 | 終了。**追試があるので EC2 は消さない／止めない**（運営の案内まで） |

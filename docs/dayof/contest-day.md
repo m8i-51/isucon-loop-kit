@@ -58,7 +58,10 @@ ssh -i ~/.ssh/moriko_pri -t isucon@HOST 'bash --noprofile --norc'
 - AI による分析と生成は可
 - 採点追試あり（再起動後に再現できること）
 - 計測なしの全面書き換えは後回し
-- 終盤に再起動耐性を確認する
+- 終盤に再起動耐性を確認する（`isuctl reboot-check`。実行は `--confirm`）
+- ベストが止まったら `isuctl plateau-check` で見直す
+- 層の入れ替えは `docs/dayof/tech-choice.md`
+- 止め時は `isuctl stop-check`
 
 ## 手元の確認
 

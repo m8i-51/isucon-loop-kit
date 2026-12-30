@@ -641,6 +641,9 @@ def _format_bench_section() -> str:
         lines.append(f"- 実行: {timestamp}")
     else:
         lines.append("- 実行: 不明")
+    build = result.get("build")
+    if isinstance(build, str) and build:
+        lines.append(f"- ビルド: {build}")
     return "\n".join(lines)
 
 
