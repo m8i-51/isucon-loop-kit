@@ -25,8 +25,9 @@ BOOT_ID_COMMAND = (
     "cat /proc/sys/kernel/random/boot_id; "
     "else awk '{print $1}' /proc/uptime; fi"
 )
-_UNIT_NAME_RE = re.compile(r"^unit_name:\s*[\"']?([^\s\"'#]+)")
+_JINJA_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 _HTTP_OK = {"200", "301", "302", "404"}
+POLL_INTERVAL_SECONDS = 2.0
 
 
 def reboot_orders(hosts: list[Host]) -> tuple[list[Host], list[Host]]:
@@ -111,21 +112,52 @@ def resolve_unit_name(cwd: Path | None = None) -> str:
         group_vars = path / "ansible" / "inventory" / "group_vars" / "all.yml"
         if not group_vars.is_file():
             continue
-        app_name = "isucon-app"
-        unit = ""
-        for line in group_vars.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("app_name:"):
-                app_name = stripped.split(":", 1)[1].strip().strip("\"'")
-            match = _UNIT_NAME_RE.match(stripped)
-            if match:
-                unit = match.group(1)
-        if unit:
-            return unit.replace("{{ app_name }}", app_name).replace(
-                "{{app_name}}", app_name
+        values = _read_simple_vars(group_vars)
+        app_name = values.get("app_name") or "isucon-app"
+        unit = values.get("unit_name") or f"{app_name}.service"
+        rendered = _render_jinja(unit, {**values, "app_name": app_name})
+        if "{{" in rendered or "}}" in rendered:
+            raise ValueError(
+                f"unit_name を解決できません: {unit}。"
+                "ansible/inventory/group_vars/all.yml の値を確認してください。"
             )
-        return f"{app_name}.service"
+        return rendered
     return "isucon-app.service"
+
+
+def _read_simple_vars(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or ":" not in line or line.startswith("-"):
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key or not value:
+            continue
+        if (value.startswith('"') and value.endswith('"')) or (
+            value.startswith("'") and value.endswith("'")
+        ):
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def _render_jinja(template: str, values: dict[str, str]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in values:
+            return match.group(0)
+        return values[name]
+
+    rendered = template
+    for _ in range(5):
+        next_value = _JINJA_RE.sub(replace, rendered)
+        if next_value == rendered:
+            break
+        rendered = next_value
+    return rendered
 
 
 def _reboot_ssh_order(
@@ -195,26 +227,16 @@ def _wait_for_new_boot(
     saw_ssh = False
     while time.monotonic() < deadline:
         try:
-            ping = ssh_runner(config.ssh, host, "true", check=False)
-        except RemoteError as exc:
-            last_error = str(exc)
-            sleeper(0.05)
-            continue
-        if getattr(ping, "returncode", 1) != 0:
-            last_error = getattr(ping, "stderr", "") or "SSH が失敗"
-            sleeper(0.05)
-            continue
-        saw_ssh = True
-        try:
             new_boot = _read_boot_id(config, host, ssh_runner=ssh_runner)
         except RemoteError as exc:
             last_error = str(exc)
-            sleeper(0.05)
+            sleeper(POLL_INTERVAL_SECONDS)
             continue
+        saw_ssh = True
         if new_boot != old_boot:
             return
         last_error = "boot_id が再起動前と同じです"
-        sleeper(0.05)
+        sleeper(POLL_INTERVAL_SECONDS)
     reboot_note = ""
     if reboot_rc != 0:
         detail = reboot_err or f"exit {reboot_rc}"
@@ -233,14 +255,17 @@ def _health_command(host: Host, unit_name: str) -> str:
     roles = set(host.role)
     check_unit = "app" in roles or not roles
     check_http = bool(roles & {"app", "web"}) or not roles
+    quoted_unit = "'" + unit_name.replace("'", "'\"'\"'") + "'"
     unit_expr = (
-        f"$(systemctl is-active {unit_name} 2>/dev/null || echo inactive)"
+        f"$(systemctl is-active {quoted_unit} 2>/dev/null || echo inactive)"
         if check_unit
         else "skip"
     )
     http_expr = (
-        "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "
-        "http://127.0.0.1/ 2>/dev/null || echo 000)"
+        "$(code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "
+        "http://127.0.0.1/ 2>/dev/null || true); "
+        'if [ -z "$code" ] || [ "$code" = "000" ]; then echo 接続できず; '
+        'else echo "$code"; fi)'
         if check_http
         else "skip"
     )
@@ -273,10 +298,17 @@ def _assert_app_back(
             f"（probe=unit, state={state}）"
         )
     if check_http and values.get("http") not in _HTTP_OK:
-        code = values.get("http") or "不明"
+        code = _normalize_http_status(values.get("http") or "")
         raise RemoteError(
             f"{host.name} の HTTP probe が失敗しました（probe=http, status={code}）"
         )
+
+
+def _normalize_http_status(code: str) -> str:
+    text = code.strip()
+    if not text or text in {"000", "000000"} or set(text) <= {"0"}:
+        return "接続できず"
+    return text
 
 
 def _parse_health(stdout: str) -> dict[str, str]:

@@ -6,7 +6,12 @@ from typer.testing import CliRunner
 
 from isuctl.cli import app
 from isuctl.config import Host, IsuconConfig, ProjectConfig, save_config
-from isuctl.reboot_check import reboot_orders, run_reboot_check
+from isuctl.reboot_check import (
+    POLL_INTERVAL_SECONDS,
+    reboot_orders,
+    resolve_unit_name,
+    run_reboot_check,
+)
 from isuctl.remote import RemoteError
 
 runner = CliRunner()
@@ -202,3 +207,82 @@ def test_reboot_check_waits_out_delayed_reboot(tmp_path: Path, monkeypatch):
     )
     assert "2順序の再起動確認が終わりました" in "\n".join(lines)
     assert fleet.boot["app1"] != "boot-a"
+
+
+def test_resolve_unit_name_renders_default_all_yml(tmp_path: Path, monkeypatch):
+    repo = Path(__file__).resolve().parents[1]
+    source = repo / "ansible" / "inventory" / "group_vars" / "all.yml"
+    dest = tmp_path / "ansible" / "inventory" / "group_vars"
+    dest.mkdir(parents=True)
+    dest.joinpath("all.yml").write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    text = dest.joinpath("all.yml").read_text(encoding="utf-8")
+    assert 'unit_name: "{{ app_name }}.service"' in text
+    assert resolve_unit_name() == "isucon-app.service"
+
+
+def test_reboot_check_uses_rendered_unit_and_quotes_it(tmp_path: Path, monkeypatch):
+    repo = Path(__file__).resolve().parents[1]
+    source = repo / "ansible" / "inventory" / "group_vars" / "all.yml"
+    dest = tmp_path / "ansible" / "inventory" / "group_vars"
+    dest.mkdir(parents=True)
+    dest.joinpath("all.yml").write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    path = _config(tmp_path)
+    fleet = FakeFleet()
+    run_reboot_check(
+        path,
+        confirm=True,
+        wait_seconds=1,
+        sleeper=lambda _s: None,
+        ssh_runner=fleet,
+        check_runner=lambda: None,
+    )
+    health = [command for _name, command in fleet.seen if "is-active" in command]
+    assert health
+    for command in health:
+        assert "is-active {{" not in command
+        assert "is-active 'isucon-app.service'" in command
+        assert "is-active {{ app_name }}" not in command
+
+
+def test_reboot_check_polls_with_a_sensible_interval(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = _config(tmp_path)
+    fleet = FakeFleet()
+    fleet.reboot_rc = 1
+    fleet.reboot_stderr = "denied"
+    sleeps: list[float] = []
+    with pytest.raises(RemoteError):
+        run_reboot_check(
+            path,
+            confirm=True,
+            wait_seconds=0.2,
+            sleeper=sleeps.append,
+            ssh_runner=fleet,
+            check_runner=lambda: None,
+        )
+    assert sleeps
+    assert all(interval == POLL_INTERVAL_SECONDS for interval in sleeps)
+    assert POLL_INTERVAL_SECONDS >= 1
+
+
+def test_http_failure_status_is_readable(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = _config(tmp_path)
+    fleet = FakeFleet()
+    fleet.unit["app1"] = "active"
+    fleet.http["app1"] = "000000"
+    with pytest.raises(RemoteError, match="app1") as caught:
+        run_reboot_check(
+            path,
+            confirm=True,
+            wait_seconds=1,
+            sleeper=lambda _s: None,
+            ssh_runner=fleet,
+            check_runner=lambda: None,
+        )
+    message = str(caught.value)
+    assert "HTTP probe" in message
+    assert "000000" not in message
+    assert "接続できず" in message
