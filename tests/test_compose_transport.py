@@ -63,6 +63,9 @@ class DockerFake:
         self.uploaded: list[tuple[str, str]] = []
         self.bench_output = ""
         self.bench_rc = 0
+        self.dir_files: dict[str, str] | None = None
+        self.dir_bytes: dict[str, bytes] | None = None
+        self.cp_fail: set[str] = set()
 
     def __call__(
         self,
@@ -108,17 +111,29 @@ class DockerFake:
             src, dest = args[-2], args[-1]
             if ":" in src and ":" not in dest:
                 service, remote = src.split(":", 1)
+                if remote in self.cp_fail or f"{service}:{remote}" in self.cp_fail:
+                    rc = 1
+                    stdout = ""
+                    return subprocess.CompletedProcess(
+                        args, rc, stdout=stdout, stderr="cp failed"
+                    )
                 target = Path(dest)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 content = self.files_by_service.get(
                     (service, remote), self.files.get(remote, "copied\n")
                 )
                 if target.exists() and target.is_dir():
-                    (target / "app.py").write_text(content, encoding="utf-8")
-                    (target / "noise.log").write_text("noise\n", encoding="utf-8")
-                    vendor = target / "vendor"
-                    vendor.mkdir(exist_ok=True)
-                    (vendor / "lib.txt").write_text("x\n", encoding="utf-8")
+                    if self.dir_bytes is not None or self.dir_files is not None:
+                        for name, payload in (self.dir_files or {}).items():
+                            (target / name).write_text(payload, encoding="utf-8")
+                        for name, payload in (self.dir_bytes or {}).items():
+                            (target / name).write_bytes(payload)
+                    else:
+                        (target / "app.py").write_text(content, encoding="utf-8")
+                        (target / "noise.log").write_text("noise\n", encoding="utf-8")
+                        vendor = target / "vendor"
+                        vendor.mkdir(exist_ok=True)
+                        (vendor / "lib.txt").write_text("x\n", encoding="utf-8")
                 else:
                     target.write_text(content, encoding="utf-8")
             elif ":" in dest:
@@ -593,8 +608,28 @@ def test_discover_passes_exec_user(
     assert app_exec[app_exec.index("-u") + 1] == "isucon"
 
 
+def _tree_bytes(root: Path) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    if not root.exists():
+        return out
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and ".git" not in path.parts:
+            out[path.relative_to(root).as_posix()] = path.read_bytes()
+    return out
+
+
+def _git_files(repo: Path) -> set[str]:
+    listed = subprocess.run(
+        ["git", "-C", str(repo), "ls-files"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return {line for line in listed.stdout.splitlines() if line}
+
+
 def test_sync_down_copies_and_prunes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
     path = _write_compose(tmp_path)
@@ -609,6 +644,149 @@ def test_sync_down_copies_and_prunes(
     assert (local / ".isucon-ready").is_file()
     copied = next(call[0] for call in fake.calls if _subcommand(call[0]) == "cp")
     assert copied[-2] == "app:/home/isucon/webapp/."
+    assert "ソースの取得元: コンテナ app:/home/isucon/webapp" in capsys.readouterr().out
+
+
+def test_sync_down_binary_image_uses_project_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    src = tmp_path / "stack" / "app" / "src"
+    (src / "main.go").write_text("package main\n", encoding="utf-8")
+    (src / "go.mod").write_text("module example.com/app\n", encoding="utf-8")
+    (src / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    fake = DockerFake()
+    fake.dir_bytes = {"app": b"\x7fELF binary"}
+    _patch_docker(monkeypatch, fake)
+    before = _tree_bytes(tmp_path / "stack")
+    local = run_sync_down(path)
+    assert (local / "main.go").read_text(encoding="utf-8") == "package main\n"
+    assert (local / "go.mod").is_file()
+    assert not (local / "app").exists()
+    assert not (local / ".env").exists()
+    assert ".env" not in _git_files(local)
+    assert (local / ".isucon-ready").is_file()
+    assert _tree_bytes(tmp_path / "stack") == before
+    assert "source_dest" in capsys.readouterr().out
+
+
+def test_sync_down_missing_source_does_not_mark_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    fake = DockerFake()
+    fake.dir_bytes = {"app": b"\x7fELF binary"}
+    _patch_docker(monkeypatch, fake)
+    with pytest.raises(RemoteError, match="source_dest"):
+        run_sync_down(path)
+    work = tmp_path / "work"
+    assert not (work / ".isucon-ready").exists()
+    assert not (work / ".git").exists()
+    leftover = [p.name for p in work.iterdir()] if work.exists() else []
+    assert leftover == []
+
+
+def test_sync_down_rerun_keeps_local_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    fake = DockerFake()
+    fake.files["/home/isucon/webapp/."] = "print('ok')\n"
+    _patch_docker(monkeypatch, fake)
+    local = run_sync_down(path)
+    (local / "app.py").write_text("print('committed')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=local, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-m",
+            "edit",
+        ],
+        cwd=local,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (local / "app.py").write_text("print('dirty')\n", encoding="utf-8")
+    (local / "local_only.py").write_text("print('keep')\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="既存の作業ツリー"):
+        run_sync_down(path)
+    assert (local / "app.py").read_text(encoding="utf-8") == "print('dirty')\n"
+    assert (local / "local_only.py").read_text(encoding="utf-8") == "print('keep')\n"
+    log = subprocess.run(
+        ["git", "-C", str(local), "log", "--oneline"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "edit" in log.stdout
+
+
+def test_sync_down_skips_symlink_escaping_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    src = tmp_path / "stack" / "app" / "src"
+    (src / "main.go").write_text("package main\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("escaped\n", encoding="utf-8")
+    (src / "leak.txt").symlink_to(outside / "secret.txt")
+    fake = DockerFake()
+    fake.dir_bytes = {"app": b"\x7fELF binary"}
+    _patch_docker(monkeypatch, fake)
+    local = run_sync_down(path)
+    assert (local / "main.go").is_file()
+    assert not (local / "leak.txt").exists()
+    leaked = [
+        p.read_text(encoding="utf-8")
+        for p in local.rglob("*")
+        if p.is_file() and ".git" not in p.parts
+    ]
+    assert "escaped\n" not in leaked
+
+
+def test_sync_down_then_deploy_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    src = tmp_path / "stack" / "app" / "src"
+    (src / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    (src / "go.mod").write_text("module example.com/app\n\ngo 1.23\n", encoding="utf-8")
+    fake = DockerFake()
+    fake.dir_bytes = {"app": b"\x7fELF binary"}
+    _patch_docker(monkeypatch, fake)
+    run_sync_down(path)
+    run_deploy(path, branch="HEAD")
+    assert (src / "main.go").read_text(encoding="utf-8") == "package main\nfunc main() {}\n"
+    assert (src / "go.mod").read_text(encoding="utf-8") == "module example.com/app\n\ngo 1.23\n"
+    assert (tmp_path / "stack" / "app" / "Dockerfile").is_file()
+    assert not (src / "app").exists()
+
+
+def test_cli_sync_down_reports_missing_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _write_compose(tmp_path)
+    fake = DockerFake()
+    fake.dir_bytes = {"app": b"\x7fELF binary"}
+    _patch_docker(monkeypatch, fake)
+    result = CliRunner().invoke(app, ["sync-down", "--config", str(path)])
+    assert result.exit_code == 1
+    assert "ソースが見つかりません" in result.stdout
+    assert "source_dest" in result.stdout
+    assert not (tmp_path / "work" / ".isucon-ready").exists()
 
 
 def test_snapshot_tars_web_configs_and_copies_out(

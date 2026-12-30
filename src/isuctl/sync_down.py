@@ -7,7 +7,7 @@ from pathlib import Path
 from isuctl.compose_transport import sync_down_compose
 from isuctl.config import Host, load_config, uses_compose
 from isuctl.hostsutil import primary_host
-from isuctl.paths import mark_ready
+from isuctl.paths import mark_ready, refuse_if_local_work
 from isuctl.remote import rsync_file_from_remote, rsync_from_remote, run_ssh
 
 DEFAULT_EXCLUDES = [
@@ -83,6 +83,7 @@ def run_sync_down(config_path: Path) -> Path:
         return sync_down_compose(config_path)
     host = primary_host(config.hosts)
     local_dir = (Path.cwd() / config.project.local_dir).resolve()
+    refuse_if_local_work(local_dir)
     local_dir.mkdir(parents=True, exist_ok=True)
 
     rsync_from_remote(
@@ -95,4 +96,5 @@ def run_sync_down(config_path: Path) -> Path:
     _sync_optional_paths(config.ssh, host, local_dir)
     _ensure_git_repo(local_dir)
     mark_ready(local_dir)
+    print(f"ソースの取得元: SSH {host.name}:{host.remote_app_dir}")
     return local_dir

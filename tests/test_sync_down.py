@@ -226,6 +226,20 @@ def test_run_sync_down_marks_ready_after_git_init(tmp_path: Path, monkeypatch):
     assert call_order == ["git", "ready"]
 
 
+def test_run_sync_down_refuses_existing_local_work(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg_path = _write_config(
+        tmp_path,
+        hosts=[Host(name="app1", host="10.0.0.1", role=["app"])],
+    )
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "main.go").write_text("package main\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="既存の作業ツリー"):
+        run_sync_down(cfg_path)
+    assert (work / "main.go").read_text(encoding="utf-8") == "package main\n"
+
+
 def test_run_sync_down_does_not_mark_ready_when_git_fails(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cfg_path = _write_config(

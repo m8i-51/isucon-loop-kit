@@ -22,7 +22,11 @@ isuctl bench-note
 isuctl rollback --config examples/compose/isucon.example.toml --ref HEAD~1
 ```
 
-`past-problem/` は骨格です。過去問の compose に差し替えるときは、`service` 名とログのパス、`source_dest`（Dockerfile の `COPY` 元）をその問題に合わせます。Go のバイナリはイメージのビルド時に焼かれるので、コンテナの中のソースを直してもプロセスは変わりません。コンテナにソースが無いときは `sync-down` では取れません。アプリの checkout を `local_dir` に置いてから `deploy` してください。`deploy` が ref を build context に置いて `docker compose build` と `up -d --wait` します。未コミットの変更はイメージに入りません。
+`past-problem/` は骨格です。過去問の compose に差し替えるときは、`service` 名とログのパス、`source_dest`（Dockerfile の `COPY` 元）をその問題に合わせます。Go のバイナリはイメージのビルド時に焼かれるので、コンテナの中のソースを直してもプロセスは変わりません。
+
+`sync-down` は自動で取得元を選びます。コンテナの `remote_app_dir` に言語のソース（`.go` や `go.mod` など）があれば、今まで通りコンテナから取ります。マルチステージで実行イメージがバイナリだけのときは、`project_dir` の `source_dest` を読みます。取得元は日本語で出します。どちらにもソースが無いときは終了コード 1 で止まり、作業ツリーを ready にせず、バイナリだけのコミットも残しません。`source_dest` は `deploy` と同じく `project_dir` 内の相対パスです。シンボリックリンクが `project_dir` の外を指すファイルはコピーしません。`.env` や `*.pem` は初回コミットに入れません。
+
+`local_dir` にすでにファイルがあるときの再実行は中止します。未コミットの変更もコミット履歴も残します。やり直すときは `local_dir` を退避してください。`deploy` が ref を build context に置いて `docker compose build` と `up -d --wait` します。未コミットの変更はイメージに入りません。
 
 `compose.file` を設定すると、そのファイルだけが使われ、同じディレクトリの `compose.override.yaml` は読み込まれません。override も使いたいときは `file` を空のままにしてください。
 
@@ -47,7 +51,7 @@ docker compose --profile bench run --rm --no-deps bench ./bench -target http://w
 | isuctl | docker compose |
 | --- | --- |
 | discover | 各 service で `exec`（アプリディレクトリ、nginx / Apache / MySQL / PostgreSQL） |
-| sync-down | `cp service:<remote_app_dir>/.` → `local_dir` |
+| sync-down | コンテナにソースがあれば `cp service:<remote_app_dir>/.`。バイナリだけなら `project_dir`/`source_dest` を `local_dir` へ。`project_dir` は書き換えない |
 | deploy | `git archive` を `source_dest` へ、`build`、`up -d --wait` |
 | check | `ps --format json`。web は `nginx -t` または `apachectl -t`。HTTP はネットワーク内 |
 | provision | `up -d --build --wait` |

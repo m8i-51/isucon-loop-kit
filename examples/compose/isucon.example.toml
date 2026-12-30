@@ -16,6 +16,7 @@ file = "compose.yaml"
 project_name = "practice"
 build = ["app"]
 up = ["web", "app", "db"]
+# deploy が git archive を置く場所。コンテナにソースが無いとき sync-down もここを読む。
 source_dest = "app/src"
 bench_service = "bench"
 bench_profile = "bench"
@@ -29,7 +30,7 @@ http_url = "http://127.0.0.1/"
 name = "app1"
 host = "app"
 role = ["app"]
-remote_app_dir = "/home/isucon/webapp"
+remote_app_dir = "/app"
 transport = "compose"
 service = "app"
 

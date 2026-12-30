@@ -10,6 +10,7 @@ from __future__ import annotations
 import fnmatch
 import importlib.resources
 import json
+import os
 import re
 import shlex
 import shutil
@@ -38,7 +39,7 @@ from isuctl.log_sources import (
     require_distinct_host_dirs,
     slow_candidates,
 )
-from isuctl.paths import mark_ready, out_dir
+from isuctl.paths import mark_ready, out_dir, refuse_if_local_work
 from isuctl.probe import interpret_probe_stdout
 from isuctl.remote import RemoteError
 from isuctl.snapshot_tar import snapshot_name, snapshot_remote_command
@@ -54,6 +55,57 @@ SYNC_EXCLUDES = (
     "venv",
     "tmp",
 )
+
+# Language sources and manifests. A runtime image with only a binary
+# does not match, so sync-down can fall back to project_dir/source_dest.
+_SOURCE_SUFFIXES = frozenset(
+    {
+        ".go",
+        ".py",
+        ".rb",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".php",
+        ".rs",
+        ".java",
+        ".kt",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".ex",
+        ".exs",
+        ".erl",
+        ".sql",
+        ".html",
+        ".css",
+        ".scss",
+        ".sh",
+    }
+)
+_SOURCE_NAMES = frozenset(
+    {
+        "go.mod",
+        "go.sum",
+        "package.json",
+        "Cargo.toml",
+        "Gemfile",
+        "composer.json",
+        "pyproject.toml",
+        "requirements.txt",
+        "Makefile",
+        "Dockerfile",
+        "Gemfile.lock",
+        "package-lock.json",
+    }
+)
+_SECRET_KEY_NAMES = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
 
 COMPOSE_PROBE = """APP_DIR=""
 for d in /home/isucon/webapp /home/isucon/isunum /home/isucon /src /app; do
@@ -495,19 +547,31 @@ def discover_compose(config_path: Path) -> IsuconConfig:
     return config
 
 
+def _is_secret_name(name: str) -> bool:
+    lower = name.lower()
+    if lower == ".env" or lower.startswith(".env."):
+        return True
+    if lower.endswith(".pem"):
+        return True
+    return lower in _SECRET_KEY_NAMES
+
+
+def _excluded_name(name: str) -> bool:
+    names = {item for item in SYNC_EXCLUDES if "*" not in item}
+    patterns = [item for item in SYNC_EXCLUDES if "*" in item]
+    if name in names or _is_secret_name(name):
+        return True
+    return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
+
+
 def _prune(root: Path) -> None:
     if not root.exists():
         return
-    names = {item for item in SYNC_EXCLUDES if "*" not in item}
-    patterns = [item for item in SYNC_EXCLUDES if "*" in item]
     paths = sorted(root.rglob("*"), key=lambda path: len(path.parts), reverse=True)
     for path in paths:
         if not path.exists() or path == root:
             continue
-        matched = path.name in names or any(
-            fnmatch.fnmatch(path.name, pattern) for pattern in patterns
-        )
-        if not matched:
+        if not _excluded_name(path.name):
             continue
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path, ignore_errors=True)
@@ -515,7 +579,104 @@ def _prune(root: Path) -> None:
             path.unlink(missing_ok=True)
 
 
-def _ensure_git_repo(local_dir: Path) -> None:
+def _looks_like_source(path: Path) -> bool:
+    name = path.name
+    if name in _SOURCE_NAMES:
+        return True
+    return path.suffix.lower() in _SOURCE_SUFFIXES
+
+
+def _tree_has_source(root: Path) -> bool:
+    if not root.is_dir():
+        return False
+    for path in root.rglob("*"):
+        if _excluded_name(path.name):
+            continue
+        try:
+            is_file = path.is_file()
+        except OSError:
+            continue
+        if is_file and _looks_like_source(path):
+            return True
+    return False
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _clear_dir_contents(path: Path) -> None:
+    if not path.exists():
+        return
+    for child in path.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+
+
+def _copy_host_source(src: Path, dest: Path, project: Path) -> None:
+    """Copy ``src`` into ``dest`` without following links that leave ``project``."""
+    if not _is_within(src, project):
+        raise RemoteError("compose.source_dest は project_dir の内側にしてください")
+    dest.mkdir(parents=True, exist_ok=True)
+    src_resolved = src.resolve()
+    for dirpath, dirnames, filenames in os.walk(src_resolved, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for name in dirnames:
+            child = current / name
+            if _excluded_name(name):
+                continue
+            if child.is_symlink():
+                continue
+            if not _is_within(child, project):
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        rel = current.relative_to(src_resolved)
+        target_dir = dest / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name in filenames:
+            if _excluded_name(name):
+                continue
+            src_file = current / name
+            if src_file.is_symlink() and not _is_within(src_file, project):
+                continue
+            if not src_file.is_file():
+                continue
+            if not _is_within(src_file, project):
+                continue
+            shutil.copy2(src_file, target_dir / name, follow_symlinks=True)
+
+
+def _host_source_dir(compose: ComposeConfig, project: Path) -> Path | None:
+    if not compose.source_dest.strip():
+        return None
+    dest = _source_dest(project, compose.source_dest)
+    if dest.is_dir() and _is_within(dest, project):
+        return dest
+    return None
+
+
+def _missing_source_error(host: Host, compose: ComposeConfig) -> RemoteError:
+    source_hint = compose.source_dest.strip() or "(未設定)"
+    return RemoteError(
+        "ソースが見つかりません。"
+        f"コンテナ {host.service}:{host.remote_app_dir} に編集できるソースが無く、"
+        f"project_dir の source_dest ({source_hint}) にもソースがありません。"
+        "コンテナにソースがあるなら remote_app_dir をそのディレクトリにしてください。"
+        "マルチステージでバイナリだけのイメージなら、"
+        "[compose] source_dest を project_dir 内のソースディレクトリ"
+        "（deploy が git archive を置く場所）に設定してください。"
+    )
+
+
+def _ensure_git_repo(local_dir: Path, message: str = "リモートからの初回同期") -> None:
     if (local_dir / ".git").exists():
         return
     subprocess.run(
@@ -533,7 +694,7 @@ def _ensure_git_repo(local_dir: Path) -> None:
             "user.name=isucon",
             "commit",
             "-m",
-            "リモートからの初回同期",
+            message,
         ],
         cwd=local_dir,
         check=True,
@@ -561,18 +722,82 @@ def _sync_optional(client: ComposeClient, host: Host, local_dir: Path) -> None:
 
 def sync_down_compose(config_path: Path) -> Path:
     config = load_config(config_path)
-    ensure_compose_config(config)
-    client = _client_for(config, config_path)
+    compose = ensure_compose_config(config)
+    project = resolve_project_dir(compose, config_path)
+    client = ComposeClient(compose, project)
     host = primary_host(config.hosts)
     local_dir = (Path.cwd() / config.project.local_dir).resolve()
+    refuse_if_local_work(local_dir)
     local_dir.mkdir(parents=True, exist_ok=True)
+    origin = ""
+    copied_from_container = False
     remote = host.remote_app_dir.rstrip("/") + "/."
-    client.cp_from(host.service, remote, local_dir)
-    _prune(local_dir)
+    try:
+        client.cp_from(host.service, remote, local_dir)
+        copied_from_container = True
+    except RemoteError:
+        copied_from_container = False
+    if copied_from_container:
+        _prune(local_dir)
+        if _tree_has_source(local_dir):
+            origin = f"コンテナ {host.service}:{host.remote_app_dir}"
+    if not origin:
+        _clear_dir_contents(local_dir)
+        host_src = _host_source_dir(compose, project)
+        if host_src is not None and _tree_has_source(host_src):
+            before = _project_fingerprint(project)
+            _copy_host_source(host_src, local_dir, project)
+            _prune(local_dir)
+            if _project_fingerprint(project) != before:
+                _clear_dir_contents(local_dir)
+                raise RemoteError("sync-down が project_dir を変更したので中止しました")
+            if _tree_has_source(local_dir):
+                origin = (
+                    f"{project / compose.source_dest} "
+                    "（コンテナにソースが無いため project_dir の source_dest）"
+                )
+    if not origin:
+        _clear_dir_contents(local_dir)
+        raise _missing_source_error(host, compose)
     _sync_optional(client, host, local_dir)
-    _ensure_git_repo(local_dir)
+    message = (
+        "リモートからの初回同期"
+        if origin.startswith("コンテナ ")
+        else "project_dir からの初回同期"
+    )
+    _ensure_git_repo(local_dir, message)
     mark_ready(local_dir)
+    print(f"ソースの取得元: {origin}")
     return local_dir
+
+
+def _project_fingerprint(project: Path) -> tuple[tuple[str, int, int], ...]:
+    """Snapshot file identities under project_dir so sync-down can prove it did not write."""
+    if not project.is_dir():
+        return ()
+    rows: list[tuple[str, int, int]] = []
+    for dirpath, dirnames, filenames in os.walk(project, followlinks=False):
+        dirnames[:] = [name for name in dirnames if name != ".git"]
+        current = Path(dirpath)
+        for name in filenames:
+            path = current / name
+            try:
+                stat = path.lstat()
+            except OSError:
+                continue
+            rel = path.relative_to(project).as_posix()
+            rows.append((rel, stat.st_mtime_ns, stat.st_size))
+        for name in dirnames:
+            path = current / name
+            if path.is_symlink():
+                try:
+                    stat = path.lstat()
+                except OSError:
+                    continue
+                rel = path.relative_to(project).as_posix()
+                rows.append((rel, stat.st_mtime_ns, stat.st_size))
+    rows.sort()
+    return tuple(rows)
 
 
 def snapshot_compose(config_path: Path, label: str | None = None) -> str:
