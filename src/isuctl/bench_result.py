@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from isuctl.jsonl import read_jsonl_objects
 from isuctl.paths import out_dir
 
 _SCORE_RE = re.compile(r"(?:スコア|score)\s*[:=]\s*(\d+)", re.IGNORECASE)
@@ -87,17 +88,7 @@ def record_bench_result(
 
 def read_bench_runs(path: Path | None = None) -> list[dict[str, Any]]:
     target = path or bench_runs_path()
-    if not target.is_file():
-        return []
-    rows: list[dict[str, Any]] = []
-    for line in target.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        data = json.loads(stripped)
-        if isinstance(data, dict):
-            rows.append(data)
-    return rows
+    return [row for _lineno, row in read_jsonl_objects(target).rows]
 
 
 def latest_bench_result() -> dict[str, Any] | None:

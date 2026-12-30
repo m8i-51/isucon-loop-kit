@@ -56,3 +56,37 @@ def test_cli_plateau_check_minutes_option(tmp_path: Path, monkeypatch):
     assert result.exit_code == 0, result.stdout
     assert "見直しまでの分数: 30" in result.stdout
     assert (tmp_path / "out" / "plateau-check.json").is_file()
+
+
+def test_cli_plateau_check_malformed_jsonl(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "out" / "bench-runs.jsonl"
+    path.parent.mkdir()
+    path.write_text("{broken\n", encoding="utf-8")
+    result = runner.invoke(app, ["plateau-check"])
+    assert result.exit_code != 0
+    assert "bench-runs.jsonl:1" in result.stdout
+    assert "JSON" in result.stdout
+
+
+def test_cli_plateau_check_rejects_nan_minutes(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["plateau-check", "--minutes", "nan"])
+    assert result.exit_code != 0
+    assert "有限" in result.stdout
+
+
+def test_cli_plateau_check_warns_bad_score_type(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "out" / "bench-runs.jsonl"
+    path.parent.mkdir()
+    path.write_text(
+        '{"timestamp": "2026-12-30T08:00:00+00:00", "score": "x", "passed": true}\n'
+        '{"timestamp": "2026-12-30T08:01:00+00:00", "score": 11, "passed": true}\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(app, ["plateau-check", "--minutes", "30"])
+    assert result.exit_code == 0, result.stdout
+    assert "飛ばしました" in result.stdout
+    assert "ベスト: 11" in result.stdout
+

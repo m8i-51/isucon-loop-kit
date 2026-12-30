@@ -7,15 +7,21 @@ time one run takes. It does not bake contest-specific score numbers in.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from isuctl.bench_result import read_bench_runs
+from isuctl.bench_result import bench_runs_path
 from isuctl.build_id import resolve_build_id
+from isuctl.jsonl import read_jsonl_objects, warn_bad_score
 
 KEEP_GOING = "もう一度回す"
 STOP = "止める"
+NO_LAST_SCORE = (
+    "最後のスコアがありません。"
+    "isuctl bench --score <点数> か、compose なら isuctl bench で記録してください。"
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +33,7 @@ class StopDecision:
     sample_count: int
     build: str
     reason: str
+    warnings: tuple[str, ...] = field(default_factory=tuple)
 
 
 def scores_for_build(
@@ -74,6 +81,11 @@ def continuation_threshold(scores: list[int], remaining_runs: int) -> float:
     return threshold
 
 
+def _require_finite(name: str, value: float) -> None:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} は有限な数にしてください")
+
+
 def decide_stop(
     scores: list[int],
     *,
@@ -81,11 +93,20 @@ def decide_stop(
     remaining_seconds: float,
     run_seconds: float,
     build: str,
+    warnings: tuple[str, ...] = (),
 ) -> StopDecision:
+    _require_finite("残り時間", remaining_seconds)
+    _require_finite("1回の所要時間", run_seconds)
     if run_seconds <= 0:
         raise ValueError("1回の所要時間は正の数にしてください")
     if remaining_seconds < 0:
         raise ValueError("残り時間は 0 以上にしてください")
+    extra = list(warnings)
+    if len(scores) == 1:
+        extra.append(
+            "標本が1件だけです。同じビルドの点の振れはまだ分かりません。"
+        )
+    warn_tuple = tuple(extra)
     if not scores:
         raise ValueError(
             f"ビルド {build} のスコア記録がありません。"
@@ -101,6 +122,7 @@ def decide_stop(
             sample_count=len(scores),
             build=build,
             reason="残り時間ではもう1回走れません。最終スコアは最後の走行です。",
+            warnings=warn_tuple,
         )
     threshold = continuation_threshold(scores, remaining_runs)
     if last_score >= threshold:
@@ -121,7 +143,40 @@ def decide_stop(
         sample_count=len(scores),
         build=build,
         reason=reason,
+        warnings=warn_tuple,
     )
+
+
+def _scores_from_jsonl(
+    path: Path, build: str
+) -> tuple[list[int], int | None, list[str]]:
+    loaded = read_jsonl_objects(path)
+    warnings = list(loaded.warnings)
+    scores: list[int] = []
+    last: int | None = None
+    skipped_scores = 0
+    for lineno, row in loaded.rows:
+        row_build = row.get("build") or "unknown"
+        if str(row_build) != build:
+            continue
+        if "score" not in row:
+            skipped_scores += 1
+            warnings.append(
+                f"{path}:{lineno}: スコアが無いので飛ばしました"
+            )
+            continue
+        score = row.get("score")
+        if isinstance(score, bool) or not isinstance(score, int):
+            skipped_scores += 1
+            warn_bad_score(path, lineno, score, warnings)
+            continue
+        scores.append(score)
+        last = score
+    if skipped_scores:
+        warnings.append(
+            f"{path}: スコアとして使えない行を {skipped_scores} 件飛ばしました"
+        )
+    return scores, last, warnings
 
 
 def run_stop_check(
@@ -134,33 +189,41 @@ def run_stop_check(
     config_path: Path | None = None,
     runs_path: Path | None = None,
 ) -> StopDecision:
+    _require_finite("残り時間", remaining_seconds)
+    _require_finite("1回の所要時間", run_seconds)
     build_id = resolve_build_id(build, config_path=config_path)
+    warnings: list[str] = []
     if scores is None:
-        rows = read_bench_runs(runs_path)
-        scores = scores_for_build(rows, build_id)
-        recorded_last = last_score_for_build(rows, build_id)
+        path = runs_path or bench_runs_path()
+        scores, recorded_last, warnings = _scores_from_jsonl(path, build_id)
         if last_score is None:
             last_score = recorded_last
         if last_score is None and scores:
             last_score = scores[-1]
+    elif last_score is None and scores:
+        last_score = scores[-1]
     if last_score is None:
-        raise ValueError("最後のスコアがありません")
+        raise ValueError(NO_LAST_SCORE)
     return decide_stop(
         scores,
         last_score=last_score,
         remaining_seconds=remaining_seconds,
         run_seconds=run_seconds,
         build=build_id,
+        warnings=tuple(warnings),
     )
 
 
 def format_stop_lines(decision: StopDecision) -> list[str]:
-    lines = [
-        f"ビルド: {decision.build}",
-        f"標本数: {decision.sample_count}",
-        f"最後のスコア: {decision.last_score}",
-        f"残り走行: {decision.remaining_runs}",
-    ]
+    lines = list(decision.warnings)
+    lines.extend(
+        [
+            f"ビルド: {decision.build}",
+            f"標本数: {decision.sample_count}",
+            f"最後のスコア: {decision.last_score}",
+            f"残り走行: {decision.remaining_runs}",
+        ]
+    )
     if decision.threshold is None:
         lines.append("閾値: なし（再走行できない）")
     else:

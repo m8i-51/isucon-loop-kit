@@ -74,7 +74,7 @@ def _cli_call[T](fn: Callable[..., T], *args: object, **kwargs: object) -> T:
         # typer.Exit is a RuntimeError. Re-raise it before the handler below
         # so a deliberate exit is not printed and replaced.
         raise
-    except (DeployBlockedError, RemoteError, ValueError, RuntimeError) as exc:
+    except (DeployBlockedError, RemoteError, ValueError, RuntimeError, OSError) as exc:
         typer.secho(str(exc), fg=typer.colors.RED)
         raise typer.Exit(1) from exc
 
@@ -380,7 +380,10 @@ def stop_check(
         config_path=config if config.is_file() else None,
     )
     for line in format_stop_lines(decision):
-        typer.echo(line)
+        if "飛ばしました" in line or "標本が1件" in line:
+            typer.secho(line, fg=typer.colors.YELLOW)
+        else:
+            typer.echo(line)
 
 
 @app.command("plateau-check")
@@ -395,7 +398,10 @@ def plateau_check(
     status = _cli_call(check_plateau, minutes=minutes)
     write_plateau_marker(status)
     for line in format_plateau_lines(status):
-        if status.triggered and line.startswith("ベストの点"):
+        if (
+            (status.triggered and line.startswith("ベストの点"))
+            or "飛ばしました" in line
+        ):
             typer.secho(line, fg=typer.colors.YELLOW)
         else:
             typer.echo(line)

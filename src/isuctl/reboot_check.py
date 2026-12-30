@@ -8,6 +8,8 @@ manual start; the bench itself is left to the operator.
 
 from __future__ import annotations
 
+import math
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -18,6 +20,13 @@ from isuctl.remote import RemoteError, run_ssh
 
 CHECKLIST_TITLE = "終盤の再起動確認（残りおおよそ40分）"
 REBOOT_COMMAND = "sudo -n reboot"
+BOOT_ID_COMMAND = (
+    "if [ -r /proc/sys/kernel/random/boot_id ]; then "
+    "cat /proc/sys/kernel/random/boot_id; "
+    "else awk '{print $1}' /proc/uptime; fi"
+)
+_UNIT_NAME_RE = re.compile(r"^unit_name:\s*[\"']?([^\s\"'#]+)")
+_HTTP_OK = {"200", "301", "302", "404"}
 
 
 def reboot_orders(hosts: list[Host]) -> tuple[list[Host], list[Host]]:
@@ -39,7 +48,7 @@ def format_checklist(config: IsuconConfig) -> list[str]:
         "手順:",
         "1. いまのアプリとデータが残っていることを控える",
         f"2. 順序Aで全台を再起動する: {' → '.join(h.name for h in first) or '(なし)'}",
-        "3. 手で起動しなくてもアプリが戻ることを確認する（isuctl check）",
+        "3. 手で起動しなくてもアプリが戻ることを確認する（unit と HTTP）",
         "4. ベンチを1回走らせ、成功することと再起動前のデータが読めることを確認する",
         f"5. 順序Bで全台を再起動する: {' → '.join(h.name for h in second) or '(なし)'}",
         "6. もう一度、手動起動なしの復帰とベンチ成功を確認する",
@@ -62,6 +71,8 @@ def run_reboot_check(
     ssh_runner: Callable[..., object] | None = None,
     check_runner: Callable[..., None] | None = None,
 ) -> list[str]:
+    if not math.isfinite(wait_seconds) or wait_seconds <= 0:
+        raise ValueError("待ち秒数は正の有限な数にしてください")
     if not config_path.is_file():
         raise ValueError(f"設定がありません: {config_path}")
     config = load_config(config_path)
@@ -78,68 +89,162 @@ def run_reboot_check(
     runner = ssh_runner or run_ssh
     checker = check_runner or (lambda: run_check(config_path=config_path))
     first, second = reboot_orders(config.hosts)
+    unit_name = resolve_unit_name()
     for label, order in (("A", first), ("B", second)):
         _reboot_ssh_order(
             config,
             order,
-            label=label,
             wait_seconds=wait_seconds,
             sleeper=sleeper,
             ssh_runner=runner,
+            unit_name=unit_name,
         )
         checker()
-        lines.append(f"順序{label}のあと check が終わりました。ベンチは手元で実行してください。")
+        lines.append(f"順序{label}のあと、再起動と復帰の確認が終わりました。ベンチは手元で実行してください。")
     lines.append("2順序の再起動確認が終わりました。")
     return lines
+
+
+def resolve_unit_name(cwd: Path | None = None) -> str:
+    start = (cwd or Path.cwd()).resolve()
+    for path in [start, *start.parents]:
+        group_vars = path / "ansible" / "inventory" / "group_vars" / "all.yml"
+        if not group_vars.is_file():
+            continue
+        app_name = "isucon-app"
+        unit = ""
+        for line in group_vars.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("app_name:"):
+                app_name = stripped.split(":", 1)[1].strip().strip("\"'")
+            match = _UNIT_NAME_RE.match(stripped)
+            if match:
+                unit = match.group(1)
+        if unit:
+            return unit.replace("{{ app_name }}", app_name).replace(
+                "{{app_name}}", app_name
+            )
+        return f"{app_name}.service"
+    return "isucon-app.service"
 
 
 def _reboot_ssh_order(
     config: IsuconConfig,
     order: list[Host],
     *,
-    label: str,
     wait_seconds: float,
     sleeper: Callable[[float], None],
     ssh_runner: Callable[..., object],
+    unit_name: str,
 ) -> None:
     for host in order:
-        ssh_runner(config.ssh, host, REBOOT_COMMAND, check=False)
-        _wait_for_ssh(
+        old_boot = _read_boot_id(config, host, ssh_runner=ssh_runner)
+        reboot_result = ssh_runner(
+            config.ssh, host, REBOOT_COMMAND, check=False
+        )
+        reboot_rc = getattr(reboot_result, "returncode", 1)
+        reboot_err = (getattr(reboot_result, "stderr", "") or "").strip()
+        _wait_for_new_boot(
             config,
             host,
+            old_boot=old_boot,
             wait_seconds=wait_seconds,
             sleeper=sleeper,
             ssh_runner=ssh_runner,
+            reboot_rc=reboot_rc,
+            reboot_err=reboot_err,
         )
-        _assert_app_back(config, host, ssh_runner=ssh_runner)
-    del label
+        _assert_app_back(
+            config, host, ssh_runner=ssh_runner, unit_name=unit_name
+        )
 
 
-def _wait_for_ssh(
+def _read_boot_id(
     config: IsuconConfig,
     host: Host,
     *,
+    ssh_runner: Callable[..., object],
+) -> str:
+    try:
+        result = ssh_runner(config.ssh, host, BOOT_ID_COMMAND, check=False)
+    except RemoteError as exc:
+        raise RemoteError(
+            f"{host.name} の boot_id を読めません: {exc}"
+        ) from exc
+    returncode = getattr(result, "returncode", 1)
+    stdout = (getattr(result, "stdout", "") or "").strip()
+    if returncode != 0 or not stdout:
+        detail = (getattr(result, "stderr", "") or "").strip() or f"exit {returncode}"
+        raise RemoteError(f"{host.name} の boot_id を読めません: {detail}")
+    return stdout.splitlines()[-1].strip()
+
+
+def _wait_for_new_boot(
+    config: IsuconConfig,
+    host: Host,
+    *,
+    old_boot: str,
     wait_seconds: float,
     sleeper: Callable[[float], None],
     ssh_runner: Callable[..., object],
+    reboot_rc: int,
+    reboot_err: str,
 ) -> None:
     deadline = time.monotonic() + wait_seconds
     last_error = ""
+    saw_ssh = False
     while time.monotonic() < deadline:
         try:
-            result = ssh_runner(config.ssh, host, "true", check=False)
+            ping = ssh_runner(config.ssh, host, "true", check=False)
         except RemoteError as exc:
             last_error = str(exc)
-            sleeper(2)
+            sleeper(0.05)
             continue
-        returncode = getattr(result, "returncode", 1)
-        if returncode == 0:
+        if getattr(ping, "returncode", 1) != 0:
+            last_error = getattr(ping, "stderr", "") or "SSH が失敗"
+            sleeper(0.05)
+            continue
+        saw_ssh = True
+        try:
+            new_boot = _read_boot_id(config, host, ssh_runner=ssh_runner)
+        except RemoteError as exc:
+            last_error = str(exc)
+            sleeper(0.05)
+            continue
+        if new_boot != old_boot:
             return
-        last_error = getattr(result, "stderr", "") or f"exit {returncode}"
-        sleeper(2)
+        last_error = "boot_id が再起動前と同じです"
+        sleeper(0.05)
+    reboot_note = ""
+    if reboot_rc != 0:
+        detail = reboot_err or f"exit {reboot_rc}"
+        reboot_note = f" 再起動コマンドは失敗しています（{detail}）。"
+    if not saw_ssh:
+        raise RemoteError(
+            f"{host.name} が再起動後に SSH で戻りませんでした: {last_error}.{reboot_note}"
+        )
     raise RemoteError(
-        f"{host.name} が再起動後に SSH で戻りませんでした: {last_error}"
+        f"{host.name} の再起動を確認できませんでした。"
+        f"boot_id が変わりません（待った結果: {last_error}）。{reboot_note}"
     )
+
+
+def _health_command(host: Host, unit_name: str) -> str:
+    roles = set(host.role)
+    check_unit = "app" in roles or not roles
+    check_http = bool(roles & {"app", "web"}) or not roles
+    unit_expr = (
+        f"$(systemctl is-active {unit_name} 2>/dev/null || echo inactive)"
+        if check_unit
+        else "skip"
+    )
+    http_expr = (
+        "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "
+        "http://127.0.0.1/ 2>/dev/null || echo 000)"
+        if check_http
+        else "skip"
+    )
+    return f'printf "unit=%s\\nhttp=%s\\n" "{unit_expr}" "{http_expr}"'
 
 
 def _assert_app_back(
@@ -147,14 +252,41 @@ def _assert_app_back(
     host: Host,
     *,
     ssh_runner: Callable[..., object],
+    unit_name: str,
 ) -> None:
-    probe = (
-        "if command -v systemctl >/dev/null 2>&1; then "
-        "systemctl is-system-running --wait >/dev/null 2>&1 || true; "
-        "fi; "
-        "exit 0"
-    )
-    ssh_runner(config.ssh, host, probe, check=False)
+    command = _health_command(host, unit_name)
+    try:
+        result = ssh_runner(config.ssh, host, command, check=False)
+    except RemoteError as exc:
+        raise RemoteError(
+            f"{host.name} の復帰確認に失敗しました: {exc}"
+        ) from exc
+    stdout = getattr(result, "stdout", "") or ""
+    values = _parse_health(stdout)
+    roles = set(host.role)
+    check_unit = "app" in roles or not roles
+    check_http = bool(roles & {"app", "web"}) or not roles
+    if check_unit and values.get("unit") != "active":
+        state = values.get("unit") or "不明"
+        raise RemoteError(
+            f"{host.name} のアプリ unit が active ではありません"
+            f"（probe=unit, state={state}）"
+        )
+    if check_http and values.get("http") not in _HTTP_OK:
+        code = values.get("http") or "不明"
+        raise RemoteError(
+            f"{host.name} の HTTP probe が失敗しました（probe=http, status={code}）"
+        )
+
+
+def _parse_health(stdout: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
 
 
 def _reboot_compose_orders(

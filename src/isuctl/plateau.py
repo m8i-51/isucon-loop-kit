@@ -7,13 +7,15 @@ plateau window has elapsed. Default window is 30 minutes.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from isuctl.bench_note import read_scores
-from isuctl.bench_result import read_bench_runs
+from isuctl.bench_note import scores_path
+from isuctl.bench_result import bench_runs_path
+from isuctl.jsonl import read_jsonl_objects, warn_bad_score
 from isuctl.paths import out_dir
 
 DEFAULT_PLATEAU_MINUTES = 30
@@ -40,6 +42,7 @@ class PlateauStatus:
     best_at: datetime | None
     stalled_minutes: float | None
     source: str
+    warnings: tuple[str, ...] = field(default_factory=tuple)
 
 
 def _parse_timestamp(value: object) -> datetime | None:
@@ -55,26 +58,43 @@ def _parse_timestamp(value: object) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def _score_events() -> tuple[list[tuple[datetime, int]], str]:
+def _events_from_jsonl(
+    path: Path, *, require_passed: bool
+) -> tuple[list[tuple[datetime, int]], list[str]]:
+    loaded = read_jsonl_objects(path)
+    warnings = list(loaded.warnings)
     events: list[tuple[datetime, int]] = []
-    bench_rows = read_bench_runs()
-    for row in bench_rows:
-        if row.get("passed") is False:
+    skipped = 0
+    for lineno, row in loaded.rows:
+        if require_passed and row.get("passed") is False:
             continue
         score = row.get("score")
         stamp = _parse_timestamp(row.get("timestamp"))
-        if isinstance(score, int) and not isinstance(score, bool) and stamp is not None:
-            events.append((stamp, score))
-    if events:
-        events.sort(key=lambda item: item[0])
-        return events, "bench-runs"
-    for row in read_scores():
-        score = row.get("score")
-        stamp = _parse_timestamp(row.get("timestamp"))
-        if isinstance(score, int) and not isinstance(score, bool) and stamp is not None:
-            events.append((stamp, score))
+        if isinstance(score, bool) or not isinstance(score, int):
+            skipped += 1
+            warn_bad_score(path, lineno, score, warnings)
+            continue
+        if stamp is None:
+            skipped += 1
+            warnings.append(
+                f"{path}:{lineno}: 時刻が読めないので飛ばしました"
+            )
+            continue
+        events.append((stamp, score))
+    if skipped:
+        warnings.append(f"{path}: 使えない行を {skipped} 件飛ばしました")
     events.sort(key=lambda item: item[0])
-    return events, "scores"
+    return events, warnings
+
+
+def _score_events() -> tuple[list[tuple[datetime, int]], str, list[str]]:
+    bench_path = bench_runs_path()
+    events, warnings = _events_from_jsonl(bench_path, require_passed=True)
+    if events:
+        return events, "bench-runs", warnings
+    score_path = scores_path()
+    note_events, note_warnings = _events_from_jsonl(score_path, require_passed=False)
+    return note_events, "scores", warnings + note_warnings
 
 
 def best_improvement(
@@ -94,13 +114,14 @@ def check_plateau(
     minutes: float = DEFAULT_PLATEAU_MINUTES,
     now: datetime | None = None,
 ) -> PlateauStatus:
-    if minutes <= 0:
-        raise ValueError("停滞とみなす分数は正の数にしてください")
-    events, source = _score_events()
+    if not math.isfinite(minutes) or minutes <= 0:
+        raise ValueError("停滞とみなす分数は正の有限な数にしてください")
+    events, source, warnings = _score_events()
     best, best_at = best_improvement(events)
     current = now or datetime.now(UTC)
     if current.tzinfo is None:
         current = current.replace(tzinfo=UTC)
+    warn_tuple = tuple(warnings)
     if best is None or best_at is None:
         return PlateauStatus(
             triggered=False,
@@ -109,6 +130,7 @@ def check_plateau(
             best_at=None,
             stalled_minutes=None,
             source=source,
+            warnings=warn_tuple,
         )
     stalled = (current - best_at).total_seconds() / 60.0
     return PlateauStatus(
@@ -118,17 +140,19 @@ def check_plateau(
         best_at=best_at,
         stalled_minutes=stalled,
         source=source,
+        warnings=warn_tuple,
     )
 
 
 def format_plateau_lines(status: PlateauStatus) -> list[str]:
+    prefix = list(status.warnings)
     if status.best_score is None:
-        return [
+        return prefix + [
             "スコア記録がありません。isuctl bench か isuctl bench-note で点を残してください。",
             "見直しの門は設けません。記録が無いあいだは判定しません。",
         ]
     stalled = status.stalled_minutes or 0.0
-    lines = [
+    lines = prefix + [
         f"ベスト: {status.best_score}",
         f"ベスト更新からの経過: {stalled:.1f} 分",
         f"見直しまでの分数: {status.minutes:g}",
