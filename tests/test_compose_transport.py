@@ -1799,3 +1799,56 @@ def test_deploy_interrupt_cleans_temp_and_keeps_source_dest(
     with pytest.raises(KeyboardInterrupt):
         run_deploy(path, branch="HEAD")
     _assert_source_unchanged(src, before)
+
+
+def test_deploy_cleanup_does_not_chmod_symlink_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path, src = _prepare_deploy_tree(tmp_path)
+    outside_file = tmp_path / "outside-file.txt"
+    outside_file.write_text("keep\n", encoding="utf-8")
+    outside_file.chmod(0o640)
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    outside_dir.chmod(0o750)
+    tmp_dir = src / "tmp"
+    tmp_dir.mkdir()
+    (tmp_dir / "x").write_text("tmp\n", encoding="utf-8")
+    tmp_dir.chmod(0o555)
+    (src / "escape-file.txt").symlink_to(outside_file)
+    (src / "escape-dir").symlink_to(outside_dir)
+    _patch_docker(monkeypatch, DockerFake())
+    try:
+        run_deploy(path, branch="HEAD")
+        assert outside_file.stat().st_mode & 0o777 == 0o640
+        assert outside_dir.stat().st_mode & 0o777 == 0o750
+        assert (src / "escape-file.txt").is_symlink()
+        assert (src / "escape-dir").is_symlink()
+    finally:
+        if tmp_dir.exists():
+            tmp_dir.chmod(0o755)
+        outside_file.chmod(0o644)
+        outside_dir.chmod(0o755)
+
+
+def test_deploy_unreadable_file_inside_vendor_is_japanese_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path, src = _prepare_deploy_tree(tmp_path)
+    nested = src / "vendor" / "x"
+    nested.mkdir(parents=True)
+    hidden = nested / "v.txt"
+    hidden.write_text("vendored\n", encoding="utf-8")
+    hidden.chmod(0)
+    _patch_docker(monkeypatch, DockerFake())
+    try:
+        with pytest.raises(DeployBlockedError, match="除外ファイルを読めません"):
+            run_deploy(path, branch="HEAD")
+        assert (src / "main.go").is_file()
+        hidden.chmod(0o600)
+        assert hidden.read_text(encoding="utf-8") == "vendored\n"
+    finally:
+        if hidden.exists():
+            hidden.chmod(0o600)

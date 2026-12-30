@@ -1163,6 +1163,12 @@ def _preserve_copy(src: Path, dest: Path) -> None:
         shutil.copy2(src, dest, follow_symlinks=False)
     except PermissionError as exc:
         raise RemoteError(f"除外ファイルを読めません: {src}") from exc
+    except shutil.Error as exc:
+        path = src
+        details = exc.args[0] if exc.args else []
+        if details and isinstance(details[0], tuple) and details[0]:
+            path = details[0][0]
+        raise RemoteError(f"除外ファイルを読めません: {path}") from exc
 
 
 def _walk_readable(root: Path) -> Iterator[tuple[str, list[str], list[str]]]:
@@ -1294,14 +1300,19 @@ def _cleanup_staging(staging: Path) -> None:
         return
     except OSError:
         pass
-    for dirpath, dirnames, filenames in os.walk(staging, topdown=False):
+    for dirpath, dirnames, filenames in os.walk(staging, topdown=False, followlinks=False):
         for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
             try:
-                os.chmod(Path(dirpath) / name, 0o700)
+                os.chmod(path, 0o700, follow_symlinks=False)
             except OSError:
                 pass
+        if Path(dirpath).is_symlink():
+            continue
         try:
-            os.chmod(dirpath, 0o700)
+            os.chmod(dirpath, 0o700, follow_symlinks=False)
         except OSError:
             pass
     try:
